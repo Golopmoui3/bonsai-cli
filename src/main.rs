@@ -1557,6 +1557,8 @@ struct App {
     kv_type: Option<String>,
     spec_type: Option<String>,
     server_config_dirty: bool,
+    live_n_ctx: Option<usize>,
+    token_scale_pct: usize,
     markdown: bool,
 }
 
@@ -1627,12 +1629,15 @@ impl App {
             kv_type: cli.kv.clone(),
             spec_type: cli.spec.clone().filter(|s| s != "none"),
             server_config_dirty: false,
+            live_n_ctx: None,
+            token_scale_pct: 100,
             markdown: !cli.no_markdown,
             cli,
         })
     }
 
     async fn restart_tracked_or_pid_server(&mut self) {
+        self.live_n_ctx = None;
         if let Some(mut h) = self.server.take() {
             h.keep_alive = false; // Force restart when user explicitly changed config
             h.shutdown().await;
@@ -1645,6 +1650,7 @@ impl App {
         if health(&self.client, &self.base).await {
             let mut needs_restart = self.server_config_dirty;
             if let Some(h) = &self.server {
+                self.live_n_ctx = Some(h.ctx as usize);
                 if h.model != self.cli.model
                     || (want_mmproj && !h.mmproj)
                     || h.ctx != self.cli.ctx
@@ -1656,9 +1662,13 @@ impl App {
                 }
             } else if let Some(props) = fetch_server_props(&self.client, &self.base).await {
                 let remote_ctx = props
-                    .pointer("/default_generation_settings/params/n_ctx")
+                    .pointer("/default_generation_settings/n_ctx")
+                    .or_else(|| props.pointer("/default_generation_settings/params/n_ctx"))
                     .and_then(|v| v.as_u64())
                     .map(|n| n as u32);
+                if let Some(rc) = remote_ctx {
+                    self.live_n_ctx = Some(rc as usize);
+                }
                 let remote_vision = props
                     .pointer("/modalities/vision")
                     .and_then(|v| v.as_bool())
@@ -1843,6 +1853,7 @@ impl App {
                     eprintln!();
                 }
                 eprintln!("  \x1b[32m●\x1b[0m \x1b[90mModel engine ready ({:.1}s)\x1b[0m\n", started.elapsed().as_secs_f32());
+                self.live_n_ctx = Some(handle.ctx as usize);
                 self.server = Some(handle);
                 return Ok(());
             }
@@ -2716,6 +2727,25 @@ impl MarkdownStreamer {
     }
 }
 
+#[derive(Debug)]
+struct ContextOverflowError {
+    prompt_tokens: usize,
+    n_ctx: usize,
+    raw_msg: String,
+}
+
+impl std::fmt::Display for ContextOverflowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "context size exceeded ({} > {} tokens): {}",
+            self.prompt_tokens, self.n_ctx, self.raw_msg
+        )
+    }
+}
+
+impl std::error::Error for ContextOverflowError {}
+
 async fn stream_chat(
     client: &reqwest::Client,
     base: &str,
@@ -2738,6 +2768,31 @@ async fn stream_chat(
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            let err_type = v.pointer("/error/type").and_then(|x| x.as_str()).unwrap_or("");
+            if err_type == "exceed_context_size_error"
+                || text.contains("exceeds the available context size")
+            {
+                let prompt_tokens = v
+                    .pointer("/error/n_prompt_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0) as usize;
+                let n_ctx = v
+                    .pointer("/error/n_ctx")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0) as usize;
+                let raw_msg = v
+                    .pointer("/error/message")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&text)
+                    .to_string();
+                return Err(anyhow::Error::new(ContextOverflowError {
+                    prompt_tokens,
+                    n_ctx,
+                    raw_msg,
+                }));
+            }
+        }
         bail!("server returned {status}: {text}");
     }
 
@@ -3025,13 +3080,36 @@ impl App {
         out
     }
 
+    pub fn effective_ctx_limit(&self) -> usize {
+        self.live_n_ctx.unwrap_or(self.cli.ctx as usize).max(512)
+    }
+
+    pub fn raw_current_tokens(&self) -> usize {
+        let msgs_and_sys = estimate_total_tokens(&self.messages, self.effective_system().as_deref());
+        let tools_tok = if self.agent {
+            estimate_tokens(&tools_spec().to_string()) + 128
+        } else {
+            0
+        };
+        msgs_and_sys + tools_tok + 128
+    }
+
     pub fn estimate_current_tokens(&self) -> usize {
-        estimate_total_tokens(&self.messages, self.effective_system().as_deref())
+        (self.raw_current_tokens() * self.token_scale_pct.max(100)) / 100
+    }
+
+    fn calibrate_token_scale(&mut self, real_prompt: usize, raw_est: usize) {
+        if real_prompt > 0 && raw_est > 100 && real_prompt > raw_est {
+            let measured = ((real_prompt * 105) / raw_est).clamp(100, 260);
+            if measured > self.token_scale_pct {
+                self.token_scale_pct = measured;
+            }
+        }
     }
 
     pub fn auto_compact_if_needed(&mut self) -> bool {
         let current = self.estimate_current_tokens();
-        let limit = self.cli.ctx as usize;
+        let limit = self.effective_ctx_limit();
         let threshold = (limit * 3) / 4; // 75%
         if current > threshold {
             let mode = if current > (limit * 9 / 10) {
@@ -3056,6 +3134,97 @@ impl App {
             }
         }
         false
+    }
+
+    /// Aggressively shrinks messages when TAC alone cannot fit inside `max_prompt_tokens`
+    /// (for example when several large `web_fetch`/`read_file` tool results land in one turn).
+    pub fn ensure_fits_context(&mut self, max_prompt_tokens: usize) -> bool {
+        if self.estimate_current_tokens() <= max_prompt_tokens {
+            return false;
+        }
+        let before_msgs = self.messages.len();
+        let _ = compress_task_aware(&mut self.messages, CompressionMode::Heavy, &self.cwd);
+        if self.estimate_current_tokens() <= max_prompt_tokens {
+            return true;
+        }
+
+        // Pass 1: Clip oversized tool results even inside the latest turn
+        for cap in [2000usize, 800, 300] {
+            for msg in self.messages.iter_mut() {
+                if msg.get("role").and_then(|r| r.as_str()) == Some("tool") {
+                    if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
+                        if content.chars().count() > cap + 60 {
+                            msg["content"] = json!(clip_text(content, cap));
+                        }
+                    }
+                }
+            }
+            if self.estimate_current_tokens() <= max_prompt_tokens {
+                return true;
+            }
+        }
+
+        // Pass 2: Strip remaining reasoning traces & shrink huge historical tool_call arguments
+        let len = self.messages.len();
+        for (idx, msg) in self.messages.iter_mut().enumerate() {
+            if let Some(obj) = msg.as_object_mut() {
+                obj.remove("reasoning_content");
+                if idx + 2 < len {
+                    if let Some(tcs) = obj.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+                        for tc in tcs {
+                            if let Some(f) = tc.get_mut("function") {
+                                if let Some(args) = f.get("arguments").and_then(|a| a.as_str()) {
+                                    if args.chars().count() > 600 {
+                                        let clipped = clip_text(args, 400);
+                                        f["arguments"] = json!(clipped);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.estimate_current_tokens() <= max_prompt_tokens {
+            return true;
+        }
+
+        // Pass 3: Drop oldest middle turns after index 0 (preserving any assistant+tool group atomicity)
+        while self.estimate_current_tokens() > max_prompt_tokens && self.messages.len() > 2 {
+            let is_asst = self.messages[1]
+                .get("role")
+                .and_then(|r| r.as_str())
+                == Some("assistant");
+            self.messages.remove(1);
+            if is_asst {
+                while self.messages.len() > 1
+                    && self
+                        .messages
+                        .get(1)
+                        .and_then(|m| m.get("role"))
+                        .and_then(|r| r.as_str())
+                        == Some("tool")
+                {
+                    if self.messages.len() <= 2 {
+                        break;
+                    }
+                    self.messages.remove(1);
+                }
+            }
+        }
+        // Pass 4: If a single user/assistant prompt is still oversized, clip string contents safely
+        if self.estimate_current_tokens() > max_prompt_tokens {
+            let char_budget = (max_prompt_tokens * 2).max(800);
+            let per_msg = (char_budget / self.messages.len().max(1)).max(300);
+            for msg in self.messages.iter_mut() {
+                if let Some(s) = msg.get("content").and_then(|c| c.as_str()) {
+                    if s.chars().count() > per_msg + 60 {
+                        msg["content"] = json!(clip_text(s, per_msg));
+                    }
+                }
+            }
+        }
+        self.messages.len() != before_msgs || self.estimate_current_tokens() <= max_prompt_tokens
     }
 
     fn resolve_path(&self, p: &str) -> PathBuf {
@@ -4180,8 +4349,90 @@ impl App {
         }
     }
 
+    async fn call_chat_with_recovery(
+        &mut self,
+        omit_tools: bool,
+    ) -> Result<(Stats, String, String, Vec<ToolCall>)> {
+        let secrets = self.proxy_passwords();
+        for attempt in 0..3 {
+            self.auto_compact_if_needed();
+            let limit = self.effective_ctx_limit();
+            let headroom = (limit / 5).clamp(512, 1536);
+            let max_prompt = limit.saturating_sub(headroom).max(512);
+            if self.estimate_current_tokens() > max_prompt {
+                if self.ensure_fits_context(max_prompt) {
+                    eprintln!(
+                        "  \x1b[33m● Context trimmed before send (~{} tokens <= {} target)\x1b[0m",
+                        self.estimate_current_tokens(),
+                        max_prompt
+                    );
+                }
+            }
+            let raw_est = self.raw_current_tokens();
+            let msgs = self.request_messages();
+            let mut body = chat_body(self, &msgs);
+            if omit_tools {
+                if let Some(map) = body.as_object_mut() {
+                    map.remove("tools");
+                    map.remove("tool_choice");
+                }
+            }
+            CANCEL.store(false, Ordering::SeqCst);
+            let rem_budget = self.budget.map(|b| b.saturating_sub(self.session_tokens));
+            match stream_chat(
+                &self.client,
+                &self.base,
+                body,
+                self.show_reasoning,
+                &CANCEL,
+                &secrets,
+                self.tokens_per_sec,
+                self.load_limit,
+                self.markdown,
+                rem_budget,
+            )
+            .await
+            {
+                Ok(res) => {
+                    if res.0.prompt_n > 0 {
+                        self.calibrate_token_scale(res.0.prompt_n as usize, raw_est);
+                    }
+                    return Ok(res);
+                }
+                Err(e) => {
+                    if let Some(ov) = e.downcast_ref::<ContextOverflowError>() {
+                        if attempt < 2 {
+                            let target_ctx = if ov.n_ctx > 0 {
+                                self.live_n_ctx = Some(ov.n_ctx);
+                                ov.n_ctx
+                            } else {
+                                self.effective_ctx_limit()
+                            };
+                            if ov.prompt_tokens > 0 {
+                                self.calibrate_token_scale(ov.prompt_tokens, raw_est);
+                            }
+                            let safe_max = target_ctx
+                                .saturating_sub(1536 + attempt * 1024)
+                                .max(512);
+                            self.ensure_fits_context(safe_max);
+                            eprintln!(
+                                "\n  \x1b[33m● Context overflow ({} > {} tokens); auto-trimmed to ~{} & retrying...\x1b[0m",
+                                ov.prompt_tokens,
+                                target_ctx,
+                                self.estimate_current_tokens()
+                            );
+                            continue;
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        unreachable!("recovery loop always returns")
+    }
+
     async fn agent_loop(&mut self) -> Result<()> {
-        const MAX_ROUNDS: usize = 16;
+        const MAX_ROUNDS: usize = 32;
         for round in 0..MAX_ROUNDS {
             if let Some(b) = self.budget {
                 if self.session_tokens >= b {
@@ -4190,27 +4441,8 @@ impl App {
                     return Ok(());
                 }
             }
-            self.auto_compact_if_needed();
-            let msgs = self.request_messages();
-            let body = chat_body(self, &msgs);
-            let secrets = self.proxy_passwords();
-            CANCEL.store(false, Ordering::SeqCst);
-            let rem_budget = self.budget.map(|b| b.saturating_sub(self.session_tokens));
             let (stats, content, reasoning, mut calls) =
-                match stream_chat(
-                    &self.client,
-                    &self.base,
-                    body,
-                    self.show_reasoning,
-                    &CANCEL,
-                    &secrets,
-                    self.tokens_per_sec,
-                    self.load_limit,
-                    self.markdown,
-                    rem_budget,
-                )
-                .await
-                {
+                match self.call_chat_with_recovery(false).await {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("error: {e:#}");
@@ -4298,28 +4530,7 @@ impl App {
                     }
                 }
                 eprintln!("[agent] stopped after {MAX_ROUNDS} tool rounds; finalizing summary...");
-                self.auto_compact_if_needed();
-                let msgs = self.request_messages();
-                let mut body = chat_body(self, &msgs);
-                if let Some(map) = body.as_object_mut() {
-                    map.remove("tools");
-                    map.remove("tool_choice");
-                }
-                let rem_budget = self.budget.map(|b| b.saturating_sub(self.session_tokens));
-                match stream_chat(
-                    &self.client,
-                    &self.base,
-                    body,
-                    self.show_reasoning,
-                    &CANCEL,
-                    &secrets,
-                    self.tokens_per_sec,
-                    self.load_limit,
-                    self.markdown,
-                    rem_budget,
-                )
-                .await
-                {
+                match self.call_chat_with_recovery(true).await {
                     Ok((stats, final_content, _, _)) => {
                         self.print_stats(&stats);
                         if !final_content.is_empty() {
@@ -4715,16 +4926,21 @@ pub fn estimate_tokens(s: &str) -> usize {
     if s.is_empty() {
         return 0;
     }
-    let mut ascii_chars = 0usize;
-    let mut non_ascii_chars = 0usize;
+    let mut ascii_word = 0usize;
+    let mut ascii_punct = 0usize;
+    let mut non_ascii = 0usize;
     for c in s.chars() {
         if c.is_ascii() {
-            ascii_chars += 1;
+            if c.is_ascii_alphanumeric() || c.is_ascii_whitespace() {
+                ascii_word += 1;
+            } else {
+                ascii_punct += 1;
+            }
         } else {
-            non_ascii_chars += 1;
+            non_ascii += 1;
         }
     }
-    (ascii_chars * 10 / 35) + (non_ascii_chars * 10 / 18) + 1
+    (ascii_word * 10 / 32) + (ascii_punct * 10 / 18) + (non_ascii * 10 / 15) + 2
 }
 
 pub fn estimate_message_tokens(m: &Value) -> usize {
@@ -4835,13 +5051,20 @@ pub fn compress_task_aware(
             let target_split = messages.len().saturating_sub(protect_recent);
             let mut split_idx = target_split;
 
-            // Align split_idx to a clean turn boundary (preferably a user message)
+            // Align split_idx to a clean turn boundary (prefer user message; if none
+            // between turns — e.g. long single-turn agent tool loops — align to an assistant call).
             if split_idx > 0 && split_idx < messages.len() {
-                let forward_user = (split_idx..messages.len())
-                    .find(|&i| messages[i].get("role").and_then(|r| r.as_str()) == Some("user"));
-                let backward_user = (1..=split_idx)
-                    .rev()
-                    .find(|&i| messages[i].get("role").and_then(|r| r.as_str()) == Some("user"));
+                let is_user = |i: usize| {
+                    messages[i].get("role").and_then(|r| r.as_str()) == Some("user")
+                };
+                let is_boundary = |i: usize| {
+                    matches!(
+                        messages[i].get("role").and_then(|r| r.as_str()),
+                        Some("user" | "assistant")
+                    )
+                };
+                let forward_user = (split_idx..messages.len()).find(|&i| is_user(i));
+                let backward_user = (1..=split_idx).rev().find(|&i| is_user(i));
 
                 if let Some(u) = forward_user {
                     if messages.len() - u >= 2 || backward_user.is_none() {
@@ -4851,6 +5074,12 @@ pub fn compress_task_aware(
                     }
                 } else if let Some(b) = backward_user {
                     split_idx = b;
+                } else if let Some(a) = (2..=split_idx)
+                    .rev()
+                    .find(|&i| is_boundary(i))
+                    .or_else(|| (split_idx..messages.len()).find(|&i| is_boundary(i)))
+                {
+                    split_idx = a;
                 }
             }
 
@@ -5646,6 +5875,7 @@ async fn handle_command(
         "/clear" => {
             app.messages.clear();
             app.image = None;
+            app.token_scale_pct = 100;
             println!("conversation cleared");
         }
         "/compact" | "/compress" => {
@@ -5697,7 +5927,7 @@ async fn handle_command(
                 return Ok(false);
             }
             let current = app.estimate_current_tokens();
-            let max = app.cli.ctx as usize;
+            let max = app.effective_ctx_limit();
             let pct = (current * 100) / max.max(1);
             let bar_len = 20;
             let filled = (pct * bar_len / 100).min(bar_len);
@@ -7179,5 +7409,65 @@ mod security_audit_tests {
         assert!(leak_err.contains("proxy credentials"), "got: {leak_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tac_single_turn_multi_tool_loop_compacts() {
+        let big_html = "<div><span>item</span></div>".repeat(120);
+        let mut msgs = vec![
+            json!({"role": "user", "content": "Inspect https://example.test/api endpoints"}),
+            json!({"role": "assistant", "content": Value::Null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "web_fetch", "arguments": "{\"url\":\"https://example.test/a\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "web_fetch", "content": big_html.clone()}),
+            json!({"role": "assistant", "content": Value::Null, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "web_fetch", "arguments": "{\"url\":\"https://example.test/b\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c2", "name": "web_fetch", "content": big_html.clone()}),
+            json!({"role": "assistant", "content": Value::Null, "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "web_fetch", "arguments": "{\"url\":\"https://example.test/c\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c3", "name": "web_fetch", "content": big_html}),
+            json!({"role": "assistant", "content": Value::Null, "tool_calls": [{"id": "c4", "type": "function", "function": {"name": "web_fetch", "arguments": "{\"url\":\"https://example.test/latest\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c4", "name": "web_fetch", "content": "ok: latest result"}),
+        ];
+
+        let before = msgs.len();
+        let res = compress_task_aware(&mut msgs, CompressionMode::Heavy, Path::new(".")).unwrap();
+        assert!(res.after_tokens < res.before_tokens);
+        assert!(res.after_messages < before, "must compact earlier assistant/tool rounds even without middle user turn");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[1]["role"], "assistant", "must not leave orphan tool right after user summary");
+        assert!(msgs[0]["content"].as_str().unwrap().contains("https://example.test/a"));
+        assert!(msgs.last().unwrap()["content"].as_str().unwrap().contains("latest result"));
+    }
+
+    #[test]
+    fn test_ensure_fits_context_and_token_calibration() {
+        let cli = Cli::parse_from(["bonsai", "--ctx", "8192", "--agent"]);
+        let mut app = App::new(cli, false).unwrap();
+        let raw_payload = "<html><body><p>{\"id\":1,\"url\":\"https://example.test\"}</p></body></html>".repeat(220);
+        app.messages = vec![
+            json!({"role": "user", "content": "Fetch all 3 endpoints and summarize"}),
+            json!({"role": "assistant", "content": Value::Null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "web_fetch", "arguments": "{\"url\":\"https://example.test/1\"}"}},
+                {"id": "c2", "type": "function", "function": {"name": "web_fetch", "arguments": "{\"url\":\"https://example.test/2\"}"}},
+                {"id": "c3", "type": "function", "function": {"name": "web_fetch", "arguments": "{\"url\":\"https://example.test/3\"}"}},
+            ]}),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "web_fetch", "content": raw_payload.clone()}),
+            json!({"role": "tool", "tool_call_id": "c2", "name": "web_fetch", "content": raw_payload.clone()}),
+            json!({"role": "tool", "tool_call_id": "c3", "name": "web_fetch", "content": raw_payload}),
+        ];
+
+        assert!(app.raw_current_tokens() > 8192, "dense JSON/HTML + tools_spec must reflect large prompt");
+        let changed = app.ensure_fits_context(8192 - 1536);
+        assert!(changed);
+        assert!(
+            app.estimate_current_tokens() <= 8192 - 1536,
+            "trimmed prompt {} must fit under target {}",
+            app.estimate_current_tokens(),
+            8192 - 1536
+        );
+        assert_eq!(app.messages.len(), 5);
+
+        // Scale calibration increases estimate safely when server reports denser tokens
+        let raw_before = app.raw_current_tokens();
+        let est_before = app.estimate_current_tokens();
+        app.calibrate_token_scale(raw_before * 2, raw_before);
+        assert!(app.estimate_current_tokens() > est_before);
     }
 }
