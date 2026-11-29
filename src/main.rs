@@ -2018,6 +2018,227 @@ fn merge_tool_calls(calls: &mut Vec<ToolCall>, arr: &[Value]) {
     }
 }
 
+fn is_known_agent_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "run_command"
+            | "read_file"
+            | "write_file"
+            | "edit_file"
+            | "list_directory"
+            | "search_files"
+            | "web_fetch"
+    )
+}
+
+fn trim_xml_param_value(raw: &str) -> String {
+    let mut s = raw;
+    if let Some(rest) = s.strip_prefix("\r\n") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix('\n') {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix("\r\n") {
+        s = rest;
+    } else if let Some(rest) = s.strip_suffix('\n') {
+        s = rest;
+    }
+    s.to_string()
+}
+
+fn coerce_tool_param_value(name: &str, val: String) -> Value {
+    let t = val.trim();
+    if matches!(
+        name,
+        "timeout_sec" | "max_bytes" | "start_line" | "end_line" | "max_results" | "max_chars"
+    ) {
+        if let Ok(n) = t.parse::<i64>() {
+            return json!(n);
+        }
+    } else if matches!(name, "replace_all" | "case_sensitive" | "raw_html" | "raw") {
+        if t.eq_ignore_ascii_case("true") {
+            return json!(true);
+        } else if t.eq_ignore_ascii_case("false") {
+            return json!(false);
+        }
+    }
+    Value::String(val)
+}
+
+fn parse_xml_function_block(inner: &str) -> Option<ToolCall> {
+    let fn_pos = inner.find("<function=")?;
+    let after_eq = &inner[fn_pos + "<function=".len()..];
+    let gt = after_eq.find('>')?;
+    let tool_name = after_eq[..gt].trim();
+    if !is_known_agent_tool(tool_name) {
+        return None;
+    }
+    let body_start = &after_eq[gt + 1..];
+    let body = match body_start.find("</function>") {
+        Some(end) => &body_start[..end],
+        None => body_start,
+    };
+
+    let mut map = serde_json::Map::new();
+    let mut rest = body;
+    while let Some(p_pos) = rest.find("<parameter=") {
+        let after_peq = &rest[p_pos + "<parameter=".len()..];
+        let Some(pgt) = after_peq.find('>') else {
+            break;
+        };
+        let param_name = after_peq[..pgt].trim();
+        let val_start = &after_peq[pgt + 1..];
+        let Some(pend) = val_start.find("</parameter>") else {
+            break;
+        };
+        let val_str = trim_xml_param_value(&val_start[..pend]);
+        if !param_name.is_empty() {
+            map.insert(
+                param_name.to_string(),
+                coerce_tool_param_value(param_name, val_str),
+            );
+        }
+        rest = &val_start[pend + "</parameter>".len()..];
+    }
+
+    let args_json = serde_json::to_string(&Value::Object(map)).ok()?;
+    Some(ToolCall {
+        id: String::new(),
+        name: tool_name.to_string(),
+        arguments: args_json,
+    })
+}
+
+fn parse_json_tool_block(inner: &str) -> Option<ToolCall> {
+    let trimmed = inner.trim();
+    let v: Value = serde_json::from_str(trimmed).ok()?;
+    let name = v.get("name").and_then(|x| x.as_str())?.trim();
+    if !is_known_agent_tool(name) {
+        return None;
+    }
+    let args_str = match v.get("arguments") {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => "{}".to_string(),
+    };
+    Some(ToolCall {
+        id: String::new(),
+        name: name.to_string(),
+        arguments: args_str,
+    })
+}
+
+fn compute_fence_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut in_fence = false;
+    let mut fence_len = 0usize;
+    let mut fence_start = 0usize;
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if !in_fence && ticks >= 3 {
+            in_fence = true;
+            fence_len = ticks;
+            fence_start = offset;
+        } else if in_fence && ticks >= fence_len && trimmed[ticks..].trim().is_empty() {
+            in_fence = false;
+            ranges.push((fence_start, offset + line.len()));
+        }
+        offset += line.len();
+    }
+    if in_fence {
+        ranges.push((fence_start, text.len()));
+    }
+    ranges
+}
+
+fn offset_in_fences(pos: usize, fences: &[(usize, usize)]) -> bool {
+    fences.iter().any(|&(s, e)| pos >= s && pos < e)
+}
+
+fn parse_fallback_tool_calls(content: &str) -> (String, Vec<ToolCall>) {
+    if !content.contains("<tool_call>") && !content.contains("<function=") {
+        return (content.to_string(), Vec::new());
+    }
+    let fences = compute_fence_ranges(content);
+    let mut calls = Vec::new();
+    let mut cleaned = String::with_capacity(content.len());
+    let mut pos = 0usize;
+
+    // Pass 1: standard <tool_call>...</tool_call> blocks (Qwen XML or Hermes JSON)
+    while let Some(rel) = content[pos..].find("<tool_call>") {
+        let start = pos + rel;
+        let body_start = start + "<tool_call>".len();
+        if offset_in_fences(start, &fences) {
+            cleaned.push_str(&content[pos..body_start]);
+            pos = body_start;
+            continue;
+        }
+        let (inner_end, after_end) = match content[body_start..].find("</tool_call>") {
+            Some(end_rel) => (
+                body_start + end_rel,
+                body_start + end_rel + "</tool_call>".len(),
+            ),
+            None if content[body_start..].contains("</function>") => {
+                (content.len(), content.len())
+            }
+            None => {
+                cleaned.push_str(&content[pos..body_start]);
+                pos = body_start;
+                continue;
+            }
+        };
+        let inner = &content[body_start..inner_end];
+        let parsed = parse_xml_function_block(inner).or_else(|| parse_json_tool_block(inner));
+        if let Some(call) = parsed {
+            cleaned.push_str(&content[pos..start]);
+            calls.push(call);
+            pos = after_end;
+        } else {
+            cleaned.push_str(&content[pos..body_start]);
+            pos = body_start;
+        }
+    }
+    cleaned.push_str(&content[pos..]);
+
+    if !calls.is_empty() {
+        return (cleaned.trim().to_string(), calls);
+    }
+
+    // Pass 2: bare <function=NAME>...</function> without <tool_call> wrapper
+    let mut cleaned2 = String::with_capacity(content.len());
+    let mut pos2 = 0usize;
+    while let Some(rel) = content[pos2..].find("<function=") {
+        let start = pos2 + rel;
+        if offset_in_fences(start, &fences) {
+            let step = start + "<function=".len();
+            cleaned2.push_str(&content[pos2..step]);
+            pos2 = step;
+            continue;
+        }
+        if let Some(end_rel) = content[start..].find("</function>") {
+            let after_end = start + end_rel + "</function>".len();
+            if let Some(call) = parse_xml_function_block(&content[start..after_end]) {
+                cleaned2.push_str(&content[pos2..start]);
+                calls.push(call);
+                pos2 = after_end;
+                continue;
+            }
+        }
+        let step = start + "<function=".len();
+        cleaned2.push_str(&content[pos2..step]);
+        pos2 = step;
+    }
+    cleaned2.push_str(&content[pos2..]);
+
+    if calls.is_empty() {
+        (content.to_string(), Vec::new())
+    } else {
+        (cleaned2.trim().to_string(), calls)
+    }
+}
+
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
 fn redact_secrets(text: &str, secrets: &[String]) -> String {
@@ -4441,7 +4662,7 @@ impl App {
                     return Ok(());
                 }
             }
-            let (stats, content, reasoning, mut calls) =
+            let (stats, mut content, reasoning, mut calls) =
                 match self.call_chat_with_recovery(false).await {
                     Ok(v) => v,
                     Err(e) => {
@@ -4455,6 +4676,18 @@ impl App {
             if CANCEL.load(Ordering::SeqCst) {
                 eprintln!("\n[cancelled]");
                 return Ok(());
+            }
+
+            if calls.is_empty() && self.agent {
+                let (cleaned, fallback) = parse_fallback_tool_calls(&content);
+                if !fallback.is_empty() {
+                    eprintln!(
+                        "  \x1b[90m● Recovered {} tool call(s) from text output\x1b[0m",
+                        fallback.len()
+                    );
+                    content = cleaned;
+                    calls = fallback;
+                }
             }
 
             if calls.is_empty() {
@@ -7469,5 +7702,36 @@ mod security_audit_tests {
         let est_before = app.estimate_current_tokens();
         app.calibrate_token_scale(raw_before * 2, raw_before);
         assert!(app.estimate_current_tokens() > est_before);
+    }
+
+    #[test]
+    fn test_fallback_tool_calls_xml_json_and_fences() {
+        let screenshot_reply = "Конфликт в данных. Проверю worlds.csv напрямую:\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nC:\\Users\\Дима\\worlds.csv\n</parameter>\n<parameter=max_bytes>\n1500\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=run_command>\n<parameter=command>\npowershell -NoProfile -Command \"Write-Host ok\"\n</parameter>\n<parameter=shell>\npowershell\n</parameter>\n<parameter=timeout_sec>\n60\n</parameter>\n</function>\n</tool_call>";
+        let (cleaned, calls) = parse_fallback_tool_calls(screenshot_reply);
+        assert_eq!(cleaned, "Конфликт в данных. Проверю worlds.csv напрямую:");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read_file");
+        let a0: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(a0["path"], "C:\\Users\\Дима\\worlds.csv");
+        assert_eq!(a0["max_bytes"], 1500);
+        assert_eq!(calls[1].name, "run_command");
+        let a1: Value = serde_json::from_str(&calls[1].arguments).unwrap();
+        assert_eq!(a1["shell"], "powershell");
+        assert_eq!(a1["timeout_sec"], 60);
+
+        // Code block example must not execute; real Hermes JSON block executes
+        let mixed = "```xml\n<tool_call>\n<function=read_file>\n<parameter=path>fake</parameter>\n</function>\n</tool_call>\n```\n\n<tool_call>\n{\"name\":\"edit_file\",\"arguments\":{\"path\":\"a.txt\",\"target\":\"x\",\"replacement\":\"y\",\"replace_all\":true}}\n</tool_call>";
+        let (cleaned2, calls2) = parse_fallback_tool_calls(mixed);
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].name, "edit_file");
+        assert!(cleaned2.contains("```xml"));
+
+        // Bare <function=...> fallback without <tool_call> wrapper
+        let bare = "<function=search_files>\n<parameter=pattern>\nhello\n</parameter>\n<parameter=case_sensitive>\ntrue\n</parameter>\n</function>";
+        let (_, calls3) = parse_fallback_tool_calls(bare);
+        assert_eq!(calls3.len(), 1);
+        let a3: Value = serde_json::from_str(&calls3[0].arguments).unwrap();
+        assert_eq!(a3["pattern"], "hello");
+        assert_eq!(a3["case_sensitive"], true);
     }
 }
