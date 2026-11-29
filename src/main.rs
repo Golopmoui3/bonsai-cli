@@ -3338,7 +3338,7 @@ impl App {
             } else {
                 CompressionMode::Medium
             };
-            if let Some(res) = compress_task_aware(&mut self.messages, mode, &self.cwd) {
+            if let Some(res) = compress_task_aware_inner(&mut self.messages, mode, &self.cwd, true) {
                 let pct = if res.before_tokens > 0 {
                     (res.before_tokens.saturating_sub(res.after_tokens) * 100) / res.before_tokens
                 } else {
@@ -3364,14 +3364,15 @@ impl App {
             return false;
         }
         let before_msgs = self.messages.len();
-        let _ = compress_task_aware(&mut self.messages, CompressionMode::Heavy, &self.cwd);
+        let _ = compress_task_aware_inner(&mut self.messages, CompressionMode::Heavy, &self.cwd, true);
         if self.estimate_current_tokens() <= max_prompt_tokens {
             return true;
         }
 
-        // Pass 1: Clip oversized tool results even inside the latest turn
-        for cap in [2000usize, 800, 300] {
-            for msg in self.messages.iter_mut() {
+        // Pass 1: Clip historical (already-read) tool results first, preserving the latest unread tool tail
+        let tail_start = trailing_unread_tool_start(&self.messages);
+        for cap in [1200usize, 400, 200] {
+            for msg in self.messages[..tail_start].iter_mut() {
                 if msg.get("role").and_then(|r| r.as_str()) == Some("tool") {
                     if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
                         if content.chars().count() > cap + 60 {
@@ -3410,8 +3411,12 @@ impl App {
             return true;
         }
 
-        // Pass 3: Drop oldest middle turns after index 0 (preserving any assistant+tool group atomicity)
+        // Pass 3: Drop oldest middle turns after index 0 BEFORE clipping unread trailing tool results
         while self.estimate_current_tokens() > max_prompt_tokens && self.messages.len() > 2 {
+            let tail_now = trailing_unread_tool_start(&self.messages);
+            if tail_now <= 2 {
+                break;
+            }
             let is_asst = self.messages[1]
                 .get("role")
                 .and_then(|r| r.as_str())
@@ -3433,7 +3438,28 @@ impl App {
                 }
             }
         }
-        // Pass 4: If a single user/assistant prompt is still oversized, clip string contents safely
+        if self.estimate_current_tokens() <= max_prompt_tokens {
+            return true;
+        }
+
+        // Pass 4: Only if the fresh unread tool results themselves still exceed `max_prompt_tokens`,
+        // trim them as gently as possible so the model keeps the maximum readable portion.
+        for cap in [12_000usize, 6_000, 3_000, 1_500, 800, 300] {
+            for msg in self.messages.iter_mut() {
+                if msg.get("role").and_then(|r| r.as_str()) == Some("tool") {
+                    if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
+                        if content.chars().count() > cap + 60 {
+                            msg["content"] = json!(clip_text(content, cap));
+                        }
+                    }
+                }
+            }
+            if self.estimate_current_tokens() <= max_prompt_tokens {
+                return true;
+            }
+        }
+
+        // Pass 5: Final fallback if a user/assistant message itself is oversized
         if self.estimate_current_tokens() > max_prompt_tokens {
             let char_budget = (max_prompt_tokens * 2).max(800);
             let per_msg = (char_budget / self.messages.len().max(1)).max(300);
@@ -4414,7 +4440,12 @@ impl App {
             .or_else(|| args.get("raw"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(12_000).clamp(500, 40_000) as usize;
+        let ctx_cap = (self.effective_ctx_limit() * 2).clamp(6_000, 40_000) as u64;
+        let max_chars = args
+            .get("max_chars")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(12_000)
+            .clamp(500, ctx_cap) as usize;
         let timeout_sec = args.get("timeout_sec").and_then(|v| v.as_u64()).unwrap_or(20).clamp(3, 60);
 
         let proxy_note = match &self.proxy {
@@ -4590,7 +4621,17 @@ impl App {
                 }
             }
             let raw_est = self.raw_current_tokens();
-            let msgs = self.request_messages();
+            let mut msgs = self.request_messages();
+            if omit_tools {
+                let notice = "[System notice: Maximum tool rounds reached for this turn and tools are now disabled. Do NOT output <tool_call>, <function=...>, or XML tool tags. Summarize the concrete facts and results collected so far directly in clear text for the user.]";
+                if msgs.last().and_then(|m| m.get("role").and_then(|r| r.as_str())) == Some("user") {
+                    if let Some(prev) = msgs.last().and_then(|m| m.get("content").and_then(|c| c.as_str())).map(|s| s.to_string()) {
+                        msgs.last_mut().unwrap()["content"] = json!(format!("{prev}\n\n{notice}"));
+                    }
+                } else {
+                    msgs.push(json!({"role": "user", "content": notice}));
+                }
+            }
             let mut body = chat_body(self, &msgs);
             if omit_tools {
                 if let Some(map) = body.as_object_mut() {
@@ -4766,8 +4807,10 @@ impl App {
                 match self.call_chat_with_recovery(true).await {
                     Ok((stats, final_content, _, _)) => {
                         self.print_stats(&stats);
-                        if !final_content.is_empty() {
-                            self.messages.push(json!({"role": "assistant", "content": final_content}));
+                        let (cleaned_final, _) = parse_fallback_tool_calls(&final_content);
+                        let saved = if cleaned_final.is_empty() { final_content } else { cleaned_final };
+                        if !saved.is_empty() {
+                            self.messages.push(json!({"role": "assistant", "content": saved}));
                         }
                     }
                     Err(e) => eprintln!("summary error: {e:#}"),
@@ -5221,14 +5264,31 @@ pub fn estimate_total_tokens(messages: &[Value], system: Option<&str>) -> usize 
     total
 }
 
-fn strip_reasoning_and_condense_tools(messages: &mut [Value]) {
+fn trailing_unread_tool_start(messages: &[Value]) -> usize {
+    let mut start = messages.len();
+    while start > 0
+        && messages[start - 1].get("role").and_then(|r| r.as_str()) == Some("tool")
+    {
+        start -= 1;
+    }
+    start
+}
+
+fn strip_reasoning_and_condense_tools(messages: &mut [Value], preserve_unread_tail: bool) {
+    let preserve_tools_from = if preserve_unread_tail {
+        trailing_unread_tool_start(messages)
+    } else {
+        messages.len()
+    };
     let len = messages.len();
     for i in 0..len {
         if let Some(obj) = messages[i].as_object_mut() {
             if i + 1 < len {
                 obj.remove("reasoning_content");
             }
-            if obj.get("role").and_then(|r| r.as_str()) == Some("tool") {
+            if i < preserve_tools_from
+                && obj.get("role").and_then(|r| r.as_str()) == Some("tool")
+            {
                 if let Some(content) = obj.get("content").and_then(|c| c.as_str()) {
                     if content.chars().count() > 500 {
                         obj.insert("content".to_string(), json!(clip_text(content, 400)));
@@ -5243,6 +5303,15 @@ pub fn compress_task_aware(
     messages: &mut Vec<Value>,
     mode: CompressionMode,
     cwd: &Path,
+) -> Option<CompressionResult> {
+    compress_task_aware_inner(messages, mode, cwd, false)
+}
+
+pub fn compress_task_aware_inner(
+    messages: &mut Vec<Value>,
+    mode: CompressionMode,
+    cwd: &Path,
+    preserve_unread_tail: bool,
 ) -> Option<CompressionResult> {
     if messages.is_empty() {
         return None;
@@ -5259,7 +5328,7 @@ pub fn compress_task_aware(
     };
 
     if messages.len() <= protect_recent && mode != CompressionMode::Light {
-        strip_reasoning_and_condense_tools(messages);
+        strip_reasoning_and_condense_tools(messages, preserve_unread_tail);
         let after_tokens = estimate_total_tokens(messages, None);
         if after_tokens < before_tokens {
             return Some(CompressionResult {
@@ -5276,7 +5345,7 @@ pub fn compress_task_aware(
 
     match mode {
         CompressionMode::Light => {
-            strip_reasoning_and_condense_tools(messages);
+            strip_reasoning_and_condense_tools(messages, preserve_unread_tail);
         }
         CompressionMode::Medium | CompressionMode::Heavy => {
             // Find a semantic split index to ensure we never orphan a tool message
@@ -5323,7 +5392,7 @@ pub fn compress_task_aware(
 
             if split_idx == 0 || split_idx >= messages.len() {
                 // Fallback: strip reasoning and condense oversized tool outputs
-                strip_reasoning_and_condense_tools(messages);
+                strip_reasoning_and_condense_tools(messages, preserve_unread_tail);
                 let after_tokens = estimate_total_tokens(messages, None);
                 if after_tokens < before_tokens {
                     return Some(CompressionResult {
@@ -5512,7 +5581,7 @@ pub fn compress_task_aware(
                 messages.insert(0, json!({ "role": "user", "content": summary }));
             }
 
-            strip_reasoning_and_condense_tools(messages);
+            strip_reasoning_and_condense_tools(messages, preserve_unread_tail);
         }
     }
 
@@ -7733,5 +7802,72 @@ mod security_audit_tests {
         let a3: Value = serde_json::from_str(&calls3[0].arguments).unwrap();
         assert_eq!(a3["pattern"], "hello");
         assert_eq!(a3["case_sensitive"], true);
+    }
+
+    #[test]
+    fn test_agent_auto_compact_preserves_unread_tail_tool() {
+        let cli = Cli::parse_from(["bonsai", "--ctx", "8192", "--agent"]);
+        let mut app = App::new(cli, false).unwrap();
+
+        let old_payload = format!("OLD_HEADER {} OLD_END", "a".repeat(4500));
+        let fresh_payload = format!("FRESH_START {} FRESH_END", "z".repeat(4200));
+
+        let mut msgs = vec![json!({"role": "user", "content": "Inspect https://example.test"})];
+        for idx in 0..5 {
+            let cid = format!("old_{idx}");
+            msgs.push(json!({
+                "role": "assistant",
+                "reasoning_content": "r".repeat(600),
+                "content": Value::Null,
+                "tool_calls": [{
+                    "id": cid,
+                    "type": "function",
+                    "function": {"name": "web_fetch", "arguments": format!("{{\"url\":\"https://example.test/{idx}\"}}")}
+                }]
+            }));
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("old_{idx}"),
+                "name": "web_fetch",
+                "content": old_payload
+            }));
+        }
+        msgs.push(json!({
+            "role": "assistant",
+            "content": Value::Null,
+            "tool_calls": [{
+                "id": "fresh_call",
+                "type": "function",
+                "function": {"name": "web_fetch", "arguments": "{\"url\":\"https://example.test/fresh\"}"}
+            }]
+        }));
+        msgs.push(json!({
+            "role": "tool",
+            "tool_call_id": "fresh_call",
+            "name": "web_fetch",
+            "content": fresh_payload
+        }));
+
+        app.messages = msgs.clone();
+        assert!(app.auto_compact_if_needed(), "auto_compact_if_needed should trigger above 75% of 8192");
+
+        let last_auto = app
+            .messages
+            .last()
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .expect("trailing unread tool message must remain");
+        assert_eq!(last_auto, fresh_payload, "unread trailing tool result must not be truncated before the model reads it");
+        assert!(app.messages.len() < msgs.len(), "older turns should still be compacted");
+
+        // Manual /compact continues to condense all oversized tool messages including trailing ones.
+        let res = compress_task_aware(&mut msgs, CompressionMode::Heavy, Path::new("."));
+        assert!(res.is_some());
+        let last_manual = msgs
+            .last()
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .unwrap();
+        assert!(last_manual.chars().count() < 500, "manual /compact should condense oversized tools");
     }
 }
