@@ -71,6 +71,7 @@ fn get_console_width() -> Option<usize> {
         ) -> i32;
     }
     const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF5;
+    const STD_ERROR_HANDLE: u32 = 0xFFFFFFF4;
     #[repr(C)]
     struct COORD {
         x: i16,
@@ -94,12 +95,17 @@ fn get_console_width() -> Option<usize> {
     }
 
     unsafe {
-        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
-        let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
-        if GetConsoleScreenBufferInfo(handle, &mut info) != 0 {
-            let width = info.srWindow.right - info.srWindow.left + 1;
-            if width > 20 {
-                return Some(width as usize);
+        for handle_id in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let handle = GetStdHandle(handle_id);
+            if handle.is_null() || handle as isize == -1 {
+                continue;
+            }
+            let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+            if GetConsoleScreenBufferInfo(handle, &mut info) != 0 {
+                let width = info.srWindow.right - info.srWindow.left + 1;
+                if width > 20 {
+                    return Some(width as usize);
+                }
             }
         }
     }
@@ -387,12 +393,44 @@ struct Cli {
 // Paths / pid file
 // ---------------------------------------------------------------------------
 
+#[cfg(not(test))]
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into()))
 }
 
 fn bonsai_dir() -> PathBuf {
-    home().join(".bonsai")
+    if let Some(custom) = std::env::var_os("BONSAI_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(custom);
+    }
+    #[cfg(test)]
+    {
+        return std::env::temp_dir().join(format!("bonsai_test_home_{}", std::process::id()));
+    }
+    #[cfg(not(test))]
+    {
+        home().join(".bonsai")
+    }
+}
+
+fn server_log_path(server_bin: &Path) -> PathBuf {
+    if let Some(parent) = server_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if parent.is_dir() {
+            let candidate = parent.join("server.log");
+            let writable = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&candidate)
+                .is_ok();
+            if writable {
+                return candidate;
+            }
+        }
+    }
+    let fallback = Path::new(LOG_PATH);
+    if fallback.parent().map(|p| p.is_dir()).unwrap_or(false) {
+        return fallback.to_path_buf();
+    }
+    bonsai_dir().join("server.log")
 }
 
 fn pid_path_for(port: u16) -> PathBuf {
@@ -440,7 +478,11 @@ fn ensure_ps_shim(force: bool) -> Result<()> {
     let exe = std::env::current_exe().context("locate bonsai executable")?;
     if !force {
         if let (Ok(t), Ok(e)) = (std::fs::metadata(&target), std::fs::metadata(&exe)) {
-            if t.len() == e.len() && t.len() > 0 {
+            let mtime_ok = match (t.modified(), e.modified()) {
+                (Ok(tm), Ok(em)) => tm >= em,
+                _ => false,
+            };
+            if t.len() == e.len() && t.len() > 0 && mtime_ok {
                 return Ok(());
             }
         }
@@ -547,11 +589,18 @@ fn rewrite_ps_args(
             || lower.starts_with("-f:")
             || lower.starts_with("/file:")
             || lower.starts_with("/f:");
-        let is_command = matches!(lower.as_str(), "-command" | "-c" | "/command" | "/c");
+        let is_command = matches!(lower.as_str(), "-command" | "-c" | "/command" | "/c")
+            || lower.starts_with("-command:")
+            || lower.starts_with("-c:")
+            || lower.starts_with("/command:")
+            || lower.starts_with("/c:");
         let is_encoded = matches!(
             lower.as_str(),
             "-encodedcommand" | "-encoded" | "-ec" | "-e" | "/encodedcommand" | "/encoded" | "/ec" | "/e"
-        );
+        ) || lower.starts_with("-encodedcommand:")
+            || lower.starts_with("-ec:")
+            || lower.starts_with("/encodedcommand:")
+            || lower.starts_with("/ec:");
 
         if is_file {
             let script = if lower.starts_with("-file:") || lower.starts_with("/file:") {
@@ -592,14 +641,26 @@ fn rewrite_ps_args(
         }
 
         if is_command {
-            i += 1;
-            if i >= raw.len() {
+            let mut command_parts: Vec<String> = Vec::new();
+            if let Some((_, inline)) = token.split_once(':') {
+                if !inline.is_empty() {
+                    command_parts.push(inline.to_string());
+                }
+            } else {
+                i += 1;
+                if i >= raw.len() {
+                    break;
+                }
+                command_parts.extend(raw[i..].iter().map(|a| a.to_string_lossy().into_owned()));
+            }
+            if command_parts.len() == 1 && command_parts[0] == "-" {
+                out.push(OsString::from("-Command"));
+                out.push(OsString::from("-"));
+                return Ok(out);
+            }
+            if command_parts.is_empty() {
                 break;
             }
-            let command_parts: Vec<String> = raw[i..]
-                .iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
             let command = command_parts.join(" ");
             out.push(OsString::from("-Command"));
             out.push(OsString::from(format!("{PS_PROXY_PRELUDE}{command}")));
@@ -607,20 +668,39 @@ fn rewrite_ps_args(
         }
 
         if is_encoded {
-            i += 1;
-            if i >= raw.len() {
-                break;
+            let (enc_flag, encoded_raw, next_idx) = if let Some((_, inline)) = token.split_once(':') {
+                (OsString::from("-EncodedCommand"), inline.to_string(), i + 1)
+            } else {
+                i += 1;
+                if i >= raw.len() {
+                    break;
+                }
+                (raw[i - 1].clone(), raw[i].to_string_lossy().into_owned(), i + 1)
+            };
+            let clean_b64: String = encoded_raw.chars().filter(|c| !c.is_whitespace()).collect();
+            let mut padded = clean_b64.clone();
+            while padded.len() % 4 != 0 {
+                padded.push('=');
             }
-            let encoded = raw[i].to_string_lossy();
-            if let Ok(bytes) = STANDARD.decode(encoded.as_bytes()) {
+            if let Ok(bytes) = STANDARD.decode(padded.as_bytes()) {
                 let utf16: Vec<u16> = bytes
                     .chunks_exact(2)
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 let decoded = String::from_utf16_lossy(&utf16);
-                out.push(OsString::from("-Command"));
-                out.push(OsString::from(format!("{PS_PROXY_PRELUDE}{decoded}")));
-                out.extend(raw.get(i + 1..).unwrap_or(&[]).iter().cloned());
+                let wrapped = format!("{PS_PROXY_PRELUDE}\n{decoded}");
+                let mut reencoded_bytes = Vec::with_capacity(wrapped.len() * 2);
+                for u in wrapped.encode_utf16() {
+                    reencoded_bytes.extend_from_slice(&u.to_le_bytes());
+                }
+                out.push(OsString::from("-EncodedCommand"));
+                out.push(OsString::from(STANDARD.encode(&reencoded_bytes)));
+                out.extend(raw.get(next_idx..).unwrap_or(&[]).iter().cloned());
+                return Ok(out);
+            } else {
+                out.push(enc_flag);
+                out.push(OsString::from(encoded_raw));
+                out.extend(raw.get(next_idx..).unwrap_or(&[]).iter().cloned());
                 return Ok(out);
             }
         }
@@ -960,241 +1040,299 @@ fn kill_lingering_xray() {
 }
 
 fn build_xray_outbound(node: &SubNode) -> Result<Value> {
-    let raw = &node.raw;
-    if raw.starts_with("vless://") {
-        let uri = &raw[8..];
-        let main_part = match uri.split_once('#') {
+    let raw = node.raw.trim();
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let scheme_low = scheme.to_ascii_lowercase();
+        let main_part = match rest.split_once('#') {
             Some((m, _)) => m,
-            None => uri,
+            None => rest,
         };
-        let (uuid, host_query) = main_part.split_once('@')
-            .context("missing @ in vless uri")?;
-        let (host_port, query) = match host_query.split_once('?') {
-            Some((hp, q)) => (hp, q),
-            None => (host_query, ""),
+        let (authority, query) = match main_part.split_once('?') {
+            Some((auth, q)) => (auth, q),
+            None => (main_part, ""),
         };
-        let (host, port_str) = host_port.rsplit_once(':')
-            .context("missing port in vless uri")?;
-        let host = host.trim_matches('[').trim_matches(']');
-        let port: u16 = port_str.trim_end_matches('/').parse().context("invalid port")?;
+        if scheme_low == "vless" {
+            let (uuid, host_port) = authority
+                .rsplit_once('@')
+                .context("missing @ in vless uri")?;
+            let (host, port_str) = host_port
+                .rsplit_once(':')
+                .context("missing port in vless uri")?;
+            let host = host.trim_matches('[').trim_matches(']');
+            let port: u16 = port_str.trim_end_matches('/').parse().context("invalid port")?;
 
-        let mut flow = String::new();
-        let mut security = String::new();
-        let mut sni = host.to_string();
-        let mut fp = "chrome".to_string();
-        let mut pbk = String::new();
-        let mut sid = String::new();
-        let mut net_type = "tcp".to_string();
-        let mut ws_path = String::new();
-        let mut host_hdr = String::new();
-        let mut service_name = String::new();
-        let mut xhttp_mode = String::new();
-        let mut alpn = String::new();
-        let mut allow_insecure = false;
+            let mut flow = String::new();
+            let mut security = String::new();
+            let mut sni = host.to_string();
+            let mut fp = "chrome".to_string();
+            let mut pbk = String::new();
+            let mut sid = String::new();
+            let mut spx = String::new();
+            let mut net_type = "tcp".to_string();
+            let mut ws_path = String::new();
+            let mut host_hdr = String::new();
+            let mut service_name = String::new();
+            let mut xhttp_mode = String::new();
+            let mut alpn = String::new();
+            let mut allow_insecure = false;
 
-        for param in query.split('&') {
-            if let Some((k, v)) = param.split_once('=') {
-                let v = percent_decode_simple(v);
-                match k {
-                    "flow" => flow = v,
-                    "security" => security = v,
-                    "sni" => sni = v,
-                    "fp" => fp = v,
-                    "pbk" => pbk = v,
-                    "sid" => sid = v,
-                    "type" => net_type = v.to_ascii_lowercase(),
-                    "path" => ws_path = v,
-                    "host" => host_hdr = v,
-                    "serviceName" | "servicename" => service_name = v,
-                    "mode" => xhttp_mode = v,
-                    "alpn" => alpn = v,
-                    "allowInsecure" | "insecure" => {
-                        allow_insecure = matches!(v.as_str(), "1" | "true" | "yes");
+            for param in query.split('&') {
+                if let Some((k, v)) = param.split_once('=') {
+                    let v = percent_decode_simple(v);
+                    match k {
+                        "flow" => flow = v,
+                        "security" => security = v.to_ascii_lowercase(),
+                        "sni" => sni = v,
+                        "fp" => fp = v,
+                        "pbk" => pbk = v,
+                        "sid" => sid = v,
+                        "spx" => spx = v,
+                        "type" => net_type = v.to_ascii_lowercase(),
+                        "path" => ws_path = v,
+                        "host" => host_hdr = v,
+                        "serviceName" | "servicename" => service_name = v,
+                        "mode" => xhttp_mode = v,
+                        "alpn" => alpn = v,
+                        "allowInsecure" | "insecure" => {
+                            allow_insecure = matches!(v.as_str(), "1" | "true" | "yes");
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-        }
 
-        let mut stream_settings = json!({
-            "network": net_type,
-        });
-
-        match net_type.as_str() {
-            "ws" => {
-                let mut ws = json!({
-                    "path": if ws_path.is_empty() { "/" } else { &ws_path }
-                });
-                let hdr_host = if !host_hdr.is_empty() { &host_hdr } else { &sni };
-                if !hdr_host.is_empty() {
-                    ws["headers"] = json!({ "Host": hdr_host });
-                }
-                stream_settings["wsSettings"] = ws;
-            }
-            "grpc" => {
-                stream_settings["grpcSettings"] = json!({
-                    "serviceName": service_name
-                });
-            }
-            "xhttp" | "splithttp" => {
-                let mut xh = json!({
-                    "path": if ws_path.is_empty() { "/" } else { &ws_path }
-                });
-                if !host_hdr.is_empty() {
-                    xh["host"] = json!(host_hdr);
-                }
-                if !xhttp_mode.is_empty() {
-                    xh["mode"] = json!(xhttp_mode);
-                }
-                stream_settings["xhttpSettings"] = xh;
-            }
-            "httpupgrade" => {
-                let mut hu = json!({
-                    "path": if ws_path.is_empty() { "/" } else { &ws_path }
-                });
-                if !host_hdr.is_empty() {
-                    hu["host"] = json!(host_hdr);
-                }
-                stream_settings["httpupgradeSettings"] = hu;
-            }
-            _ => {}
-        }
-
-        if security == "reality" {
-            stream_settings["security"] = json!("reality");
-            stream_settings["realitySettings"] = json!({
-                "fingerprint": if fp.is_empty() { "chrome" } else { &fp },
-                "serverName": sni,
-                "publicKey": pbk,
-                "shortId": sid,
+            let mut stream_settings = json!({
+                "network": net_type,
             });
-        } else if security == "tls" {
-            stream_settings["security"] = json!("tls");
-            let mut tls_obj = json!({
-                "serverName": sni,
-                "allowInsecure": allow_insecure,
-            });
-            if !fp.is_empty() {
-                tls_obj["fingerprint"] = json!(fp);
-            }
-            if !alpn.is_empty() {
-                let list: Vec<&str> = alpn.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-                if !list.is_empty() {
-                    tls_obj["alpn"] = json!(list);
-                }
-            }
-            stream_settings["tlsSettings"] = tls_obj;
-        }
 
-        let mut user_obj = json!({
-            "id": uuid,
-            "encryption": "none",
-        });
-        if !flow.is_empty() {
-            user_obj["flow"] = json!(flow);
-        } else if security == "reality" && net_type == "tcp" {
-            user_obj["flow"] = json!("xtls-rprx-vision");
-        }
-
-        Ok(json!({
-            "protocol": "vless",
-            "settings": {
-                "vnext": [{
-                    "address": host,
-                    "port": port,
-                    "users": [user_obj]
-                }]
-            },
-            "streamSettings": stream_settings,
-        }))
-    } else if raw.starts_with("trojan://") {
-        let uri = &raw[9..];
-        let main_part = match uri.split_once('#') {
-            Some((m, _)) => m,
-            None => uri,
-        };
-        let (password_raw, host_query) = main_part.split_once('@')
-            .context("missing @ in trojan uri")?;
-        let password = percent_decode_simple(password_raw);
-        let (host_port, query) = match host_query.split_once('?') {
-            Some((hp, q)) => (hp, q),
-            None => (host_query, ""),
-        };
-        let (host, port_str) = host_port.rsplit_once(':')
-            .context("missing port in trojan uri")?;
-        let host = host.trim_matches('[').trim_matches(']');
-        let port: u16 = port_str.trim_end_matches('/').parse().context("invalid port")?;
-        let mut sni = host.to_string();
-        let mut net_type = "tcp".to_string();
-        let mut ws_path = String::new();
-        let mut host_hdr = String::new();
-        let mut service_name = String::new();
-        let mut alpn = String::new();
-        let mut allow_insecure = false;
-
-        for param in query.split('&') {
-            if let Some((k, v)) = param.split_once('=') {
-                let v = percent_decode_simple(v);
-                match k {
-                    "sni" | "peer" => sni = v,
-                    "type" => net_type = v.to_ascii_lowercase(),
-                    "path" => ws_path = v,
-                    "host" => host_hdr = v,
-                    "serviceName" | "servicename" => service_name = v,
-                    "alpn" => alpn = v,
-                    "allowInsecure" | "insecure" => {
-                        allow_insecure = matches!(v.as_str(), "1" | "true" | "yes");
+            match net_type.as_str() {
+                "ws" => {
+                    let mut ws = json!({
+                        "path": if ws_path.is_empty() { "/" } else { &ws_path }
+                    });
+                    let hdr_host = if !host_hdr.is_empty() { &host_hdr } else { &sni };
+                    if !hdr_host.is_empty() {
+                        ws["headers"] = json!({ "Host": hdr_host });
                     }
-                    _ => {}
+                    stream_settings["wsSettings"] = ws;
+                }
+                "grpc" => {
+                    stream_settings["grpcSettings"] = json!({
+                        "serviceName": service_name
+                    });
+                }
+                "xhttp" | "splithttp" => {
+                    let mut xh = json!({
+                        "path": if ws_path.is_empty() { "/" } else { &ws_path }
+                    });
+                    if !host_hdr.is_empty() {
+                        xh["host"] = json!(host_hdr);
+                    }
+                    if !xhttp_mode.is_empty() {
+                        xh["mode"] = json!(xhttp_mode);
+                    }
+                    stream_settings["xhttpSettings"] = xh;
+                }
+                "httpupgrade" => {
+                    let mut hu = json!({
+                        "path": if ws_path.is_empty() { "/" } else { &ws_path }
+                    });
+                    if !host_hdr.is_empty() {
+                        hu["host"] = json!(host_hdr);
+                    }
+                    stream_settings["httpupgradeSettings"] = hu;
+                }
+                _ => {}
+            }
+
+            if security == "reality" {
+                stream_settings["security"] = json!("reality");
+                let mut reality_obj = json!({
+                    "fingerprint": if fp.is_empty() { "chrome" } else { &fp },
+                    "serverName": sni,
+                    "publicKey": pbk,
+                    "shortId": sid,
+                });
+                if !spx.is_empty() {
+                    reality_obj["spiderX"] = json!(spx);
+                }
+                stream_settings["realitySettings"] = reality_obj;
+            } else if security == "tls" {
+                stream_settings["security"] = json!("tls");
+                let mut tls_obj = json!({
+                    "serverName": sni,
+                    "allowInsecure": allow_insecure,
+                });
+                if !fp.is_empty() {
+                    tls_obj["fingerprint"] = json!(fp);
+                }
+                if !alpn.is_empty() {
+                    let list: Vec<&str> = alpn.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                    if !list.is_empty() {
+                        tls_obj["alpn"] = json!(list);
+                    }
+                }
+                stream_settings["tlsSettings"] = tls_obj;
+            }
+
+            let mut user_obj = json!({
+                "id": uuid,
+                "encryption": "none",
+            });
+            if !flow.is_empty() {
+                user_obj["flow"] = json!(flow);
+            } else if security == "reality" && net_type == "tcp" {
+                user_obj["flow"] = json!("xtls-rprx-vision");
+            }
+
+            return Ok(json!({
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": host,
+                        "port": port,
+                        "users": [user_obj]
+                    }]
+                },
+                "streamSettings": stream_settings,
+            }));
+        } else if scheme_low == "trojan" {
+            let (password_raw, host_port) = authority
+                .rsplit_once('@')
+                .context("missing @ in trojan uri")?;
+            let password = percent_decode_simple(password_raw);
+            let (host, port_str) = host_port
+                .rsplit_once(':')
+                .context("missing port in trojan uri")?;
+            let host = host.trim_matches('[').trim_matches(']');
+            let port: u16 = port_str.trim_end_matches('/').parse().context("invalid port")?;
+            let mut sni = host.to_string();
+            let mut security = "tls".to_string();
+            let mut fp = String::new();
+            let mut pbk = String::new();
+            let mut sid = String::new();
+            let mut spx = String::new();
+            let mut net_type = "tcp".to_string();
+            let mut ws_path = String::new();
+            let mut host_hdr = String::new();
+            let mut service_name = String::new();
+            let mut xhttp_mode = String::new();
+            let mut alpn = String::new();
+            let mut allow_insecure = false;
+
+            for param in query.split('&') {
+                if let Some((k, v)) = param.split_once('=') {
+                    let v = percent_decode_simple(v);
+                    match k {
+                        "sni" | "peer" => sni = v,
+                        "security" => security = v.to_ascii_lowercase(),
+                        "fp" => fp = v,
+                        "pbk" => pbk = v,
+                        "sid" => sid = v,
+                        "spx" => spx = v,
+                        "type" => net_type = v.to_ascii_lowercase(),
+                        "path" => ws_path = v,
+                        "host" => host_hdr = v,
+                        "serviceName" | "servicename" => service_name = v,
+                        "mode" => xhttp_mode = v,
+                        "alpn" => alpn = v,
+                        "allowInsecure" | "insecure" => {
+                            allow_insecure = matches!(v.as_str(), "1" | "true" | "yes");
+                        }
+                        _ => {}
+                    }
                 }
             }
-        }
 
-        let mut tls_obj = json!({
-            "serverName": sni,
-            "allowInsecure": allow_insecure,
-        });
-        if !alpn.is_empty() {
-            let list: Vec<&str> = alpn.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-            if !list.is_empty() {
-                tls_obj["alpn"] = json!(list);
-            }
-        }
-
-        let mut stream_settings = json!({
-            "network": net_type,
-            "security": "tls",
-            "tlsSettings": tls_obj,
-        });
-        if net_type == "ws" {
-            let mut ws = json!({
-                "path": if ws_path.is_empty() { "/" } else { &ws_path }
+            let mut stream_settings = json!({
+                "network": net_type,
             });
-            let hdr_host = if !host_hdr.is_empty() { &host_hdr } else { &sni };
-            if !hdr_host.is_empty() {
-                ws["headers"] = json!({ "Host": hdr_host });
+            if security == "reality" {
+                stream_settings["security"] = json!("reality");
+                let mut reality_obj = json!({
+                    "fingerprint": if fp.is_empty() { "chrome" } else { &fp },
+                    "serverName": sni,
+                    "publicKey": pbk,
+                    "shortId": sid,
+                });
+                if !spx.is_empty() {
+                    reality_obj["spiderX"] = json!(spx);
+                }
+                stream_settings["realitySettings"] = reality_obj;
+            } else if security != "none" {
+                let mut tls_obj = json!({
+                    "serverName": sni,
+                    "allowInsecure": allow_insecure,
+                });
+                if !fp.is_empty() {
+                    tls_obj["fingerprint"] = json!(fp);
+                }
+                if !alpn.is_empty() {
+                    let list: Vec<&str> = alpn.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                    if !list.is_empty() {
+                        tls_obj["alpn"] = json!(list);
+                    }
+                }
+                stream_settings["security"] = json!("tls");
+                stream_settings["tlsSettings"] = tls_obj;
+            } else {
+                stream_settings["security"] = json!("none");
             }
-            stream_settings["wsSettings"] = ws;
-        } else if net_type == "grpc" {
-            stream_settings["grpcSettings"] = json!({
-                "serviceName": service_name
-            });
-        }
 
-        Ok(json!({
-            "protocol": "trojan",
-            "settings": {
-                "servers": [{
-                    "address": host,
-                    "port": port,
-                    "password": password,
-                }]
-            },
-            "streamSettings": stream_settings
-        }))
-    } else {
-        bail!("Protocol '{}' is not supported by the Xray client bridge yet", node.proto);
+            match net_type.as_str() {
+                "ws" => {
+                    let mut ws = json!({
+                        "path": if ws_path.is_empty() { "/" } else { &ws_path }
+                    });
+                    let hdr_host = if !host_hdr.is_empty() { &host_hdr } else { &sni };
+                    if !hdr_host.is_empty() {
+                        ws["headers"] = json!({ "Host": hdr_host });
+                    }
+                    stream_settings["wsSettings"] = ws;
+                }
+                "grpc" => {
+                    stream_settings["grpcSettings"] = json!({
+                        "serviceName": service_name
+                    });
+                }
+                "xhttp" | "splithttp" => {
+                    let mut xh = json!({
+                        "path": if ws_path.is_empty() { "/" } else { &ws_path }
+                    });
+                    if !host_hdr.is_empty() {
+                        xh["host"] = json!(host_hdr);
+                    }
+                    if !xhttp_mode.is_empty() {
+                        xh["mode"] = json!(xhttp_mode);
+                    }
+                    stream_settings["xhttpSettings"] = xh;
+                }
+                "httpupgrade" => {
+                    let mut hu = json!({
+                        "path": if ws_path.is_empty() { "/" } else { &ws_path }
+                    });
+                    if !host_hdr.is_empty() {
+                        hu["host"] = json!(host_hdr);
+                    }
+                    stream_settings["httpupgradeSettings"] = hu;
+                }
+                _ => {}
+            }
+
+            return Ok(json!({
+                "protocol": "trojan",
+                "settings": {
+                    "servers": [{
+                        "address": host,
+                        "port": port,
+                        "password": password,
+                    }]
+                },
+                "streamSettings": stream_settings
+            }));
+        }
     }
+    bail!("Protocol '{}' is not supported by the Xray client bridge yet", node.proto);
 }
 
 fn normalize_proxy(input: &str) -> Result<String> {
@@ -1272,7 +1410,7 @@ fn apply_proxy_env(cmd: &mut tokio::process::Command, proxy: &str) {
     }
 }
 
-const PS_PROXY_PRELUDE: &str = r#"$bp=$env:BONSAI_PROXY; if($bp){ try { $u=[Uri]$bp; $wp=New-Object System.Net.WebProxy($u); if($u.UserInfo){ $c=$u.UserInfo.Split(':',2); $pu=[Uri]::UnescapeDataString($c[0]); $pp=[Uri]::UnescapeDataString($c[1]); $wp.Credentials=New-Object System.Net.NetworkCredential($pu,$pp); $sec=ConvertTo-SecureString $pp -AsPlainText -Force; $pc=New-Object System.Management.Automation.PSCredential($pu,$sec); $PSDefaultParameterValues['Invoke-WebRequest:ProxyCredential']=$pc; $PSDefaultParameterValues['Invoke-RestMethod:ProxyCredential']=$pc }; [System.Net.WebRequest]::DefaultWebProxy=$wp; $PSDefaultParameterValues['Invoke-WebRequest:Proxy']=$bp; $PSDefaultParameterValues['Invoke-RestMethod:Proxy']=$bp } catch {} }; "#;
+const PS_PROXY_PRELUDE: &str = r#"$bp=$env:BONSAI_PROXY; if($bp){ try { $u=[Uri]$bp; $baseUri="$($u.Scheme)://$($u.Authority)"; $wp=New-Object System.Net.WebProxy($baseUri,$true,[string[]]@('localhost','127\.0\.0\.1','\[?::1\]?')); if($u.UserInfo){ $c=$u.UserInfo.Split(':',2); $pu=[Uri]::UnescapeDataString($c[0]); $pp=if($c.Count -gt 1){ [Uri]::UnescapeDataString($c[1]) } else { '' }; $wp.Credentials=New-Object System.Net.NetworkCredential($pu,$pp) }; [System.Net.WebRequest]::DefaultWebProxy=$wp } catch {} }; "#;
 
 const PS_FILE_WRAPPER_BODY: &str = r#"
 $__s=$env:BONSAI_PS_SCRIPT
@@ -1349,12 +1487,12 @@ fn clear_pid_if(port: u16, pid: u32) {
     }
 }
 
-fn rotate_server_log_if_large() {
-    if let Ok(meta) = std::fs::metadata(LOG_PATH) {
+fn rotate_server_log_if_large(log_path: &Path) {
+    if let Ok(meta) = std::fs::metadata(log_path) {
         if meta.len() > 5 * 1024 * 1024 {
-            let old = format!("{LOG_PATH}.old");
+            let old = log_path.with_extension("log.old");
             let _ = std::fs::remove_file(&old);
-            let _ = std::fs::rename(LOG_PATH, old);
+            let _ = std::fs::rename(log_path, old);
         }
     }
 }
@@ -1562,10 +1700,20 @@ struct App {
     markdown: bool,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TextEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16LeBom,
+    Utf16BeBom,
+}
+
 impl App {
     fn new(cli: Cli, interactive: bool) -> Result<Self> {
         ensure_dirs()?;
-        kill_lingering_xray();
+        if interactive || cli.proxy.is_some() {
+            kill_lingering_xray();
+        }
         let mut sampling = preset(cli.effort);
         if let Some(v) = cli.temp {
             sampling.temp = v;
@@ -1598,7 +1746,9 @@ impl App {
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(r"C:\Bonsai"));
         let last_clip_seq = clipboard_seq();
-        let _ = std::fs::remove_dir_all(bonsai_dir().join("clipboard"));
+        if interactive {
+            let _ = std::fs::remove_dir_all(bonsai_dir().join("clipboard"));
+        }
         Ok(App {
             system: cli.system.clone(),
             image: cli.image.clone(),
@@ -1750,12 +1900,16 @@ impl App {
             bail!("model not found at {}", model.display());
         }
 
-        rotate_server_log_if_large();
+        let log_path = server_log_path(&bin);
+        if let Some(p) = log_path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        rotate_server_log_if_large(&log_path);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(LOG_PATH)
-            .with_context(|| format!("open log {LOG_PATH}"))?;
+            .open(&log_path)
+            .with_context(|| format!("open log {}", log_path.display()))?;
         let log_err = log.try_clone()?;
 
         let mut cmd = tokio::process::Command::new(&bin);
@@ -1809,12 +1963,11 @@ impl App {
                 cmd.arg("--spec-type").arg(spec);
             }
         }
-        if want_mmproj {
-            if Path::new(DEFAULT_MMPROJ).exists() {
-                cmd.arg("--mmproj").arg(DEFAULT_MMPROJ);
-            } else {
-                eprintln!("warning: --image given but {DEFAULT_MMPROJ} is missing");
-            }
+        let mmproj_loaded = want_mmproj && Path::new(DEFAULT_MMPROJ).exists();
+        if mmproj_loaded {
+            cmd.arg("--mmproj").arg(DEFAULT_MMPROJ);
+        } else if want_mmproj {
+            eprintln!("warning: --image given but {DEFAULT_MMPROJ} is missing");
         }
 
         eprintln!("  \x1b[90m● Initializing local model engine (27B-Q1)...\x1b[0m");
@@ -1828,7 +1981,7 @@ impl App {
             port: self.cli.port,
             owned: true,
             keep_alive: self.cli.keep_alive,
-            mmproj: want_mmproj,
+            mmproj: mmproj_loaded,
             model: self.cli.model.clone(),
             ctx: self.cli.ctx,
             ngl: self.cli.ngl,
@@ -1860,9 +2013,10 @@ impl App {
             if let Some(c) = handle.child.as_mut() {
                 if let Some(status) = c.try_wait()? {
                     clear_pid_if(self.cli.port, pid);
-                    let t = tail(LOG_PATH, 8192);
+                    let t = tail(&log_path.to_string_lossy(), 8192);
                     bail!(
-                        "llama-server exited with {status}\n--- {LOG_PATH} (tail) ---\n{}",
+                        "llama-server exited with {status}\n--- {} (tail) ---\n{}",
+                        log_path.display(),
                         t.trim_end()
                     );
                 }
@@ -1872,9 +2026,10 @@ impl App {
                     let _ = c.kill().await;
                 }
                 clear_pid_if(self.cli.port, pid);
-                let t = tail(LOG_PATH, 8192);
+                let t = tail(&log_path.to_string_lossy(), 8192);
                 bail!(
-                    "llama-server did not become healthy in 600s\n--- {LOG_PATH} (tail) ---\n{}",
+                    "llama-server did not become healthy in 600s\n--- {} (tail) ---\n{}",
+                    log_path.display(),
                     t.trim_end()
                 );
             }
@@ -2065,48 +2220,66 @@ fn coerce_tool_param_value(name: &str, val: String) -> Value {
     Value::String(val)
 }
 
-fn parse_xml_function_block(inner: &str) -> Option<ToolCall> {
-    let fn_pos = inner.find("<function=")?;
-    let after_eq = &inner[fn_pos + "<function=".len()..];
-    let gt = after_eq.find('>')?;
-    let tool_name = after_eq[..gt].trim();
-    if !is_known_agent_tool(tool_name) {
-        return None;
-    }
-    let body_start = &after_eq[gt + 1..];
-    let body = match body_start.find("</function>") {
-        Some(end) => &body_start[..end],
-        None => body_start,
-    };
-
-    let mut map = serde_json::Map::new();
-    let mut rest = body;
-    while let Some(p_pos) = rest.find("<parameter=") {
-        let after_peq = &rest[p_pos + "<parameter=".len()..];
-        let Some(pgt) = after_peq.find('>') else {
+fn parse_xml_function_blocks(inner: &str) -> Vec<ToolCall> {
+    let mut results = Vec::new();
+    let mut cursor = inner;
+    while let Some(fn_pos) = cursor.find("<function=") {
+        let after_eq = &cursor[fn_pos + "<function=".len()..];
+        let Some(gt) = after_eq.find('>') else {
             break;
         };
-        let param_name = after_peq[..pgt].trim();
-        let val_start = &after_peq[pgt + 1..];
-        let Some(pend) = val_start.find("</parameter>") else {
-            break;
+        let tool_name = after_eq[..gt].trim();
+        let body_start = &after_eq[gt + 1..];
+        let (body, next_cursor) = match body_start.find("</function>") {
+            Some(end) => (&body_start[..end], &body_start[end + "</function>".len()..]),
+            None => {
+                // Stop before another <function= if closing tag was omitted
+                match body_start.find("<function=") {
+                    Some(next_fn) => (&body_start[..next_fn], &body_start[next_fn..]),
+                    None => (body_start, ""),
+                }
+            }
         };
-        let val_str = trim_xml_param_value(&val_start[..pend]);
-        if !param_name.is_empty() {
-            map.insert(
-                param_name.to_string(),
-                coerce_tool_param_value(param_name, val_str),
-            );
+        cursor = next_cursor;
+        if !is_known_agent_tool(tool_name) {
+            continue;
         }
-        rest = &val_start[pend + "</parameter>".len()..];
-    }
 
-    let args_json = serde_json::to_string(&Value::Object(map)).ok()?;
-    Some(ToolCall {
-        id: String::new(),
-        name: tool_name.to_string(),
-        arguments: args_json,
-    })
+        let mut map = serde_json::Map::new();
+        let mut rest = body;
+        while let Some(p_pos) = rest.find("<parameter=") {
+            let after_peq = &rest[p_pos + "<parameter=".len()..];
+            let Some(pgt) = after_peq.find('>') else {
+                break;
+            };
+            let param_name = after_peq[..pgt].trim();
+            let val_start = &after_peq[pgt + 1..];
+            let Some(pend) = val_start.find("</parameter>") else {
+                break;
+            };
+            let val_str = trim_xml_param_value(&val_start[..pend]);
+            if !param_name.is_empty() {
+                map.insert(
+                    param_name.to_string(),
+                    coerce_tool_param_value(param_name, val_str),
+                );
+            }
+            rest = &val_start[pend + "</parameter>".len()..];
+        }
+
+        if let Ok(args_json) = serde_json::to_string(&Value::Object(map)) {
+            results.push(ToolCall {
+                id: String::new(),
+                name: tool_name.to_string(),
+                arguments: args_json,
+            });
+        }
+    }
+    results
+}
+
+fn parse_xml_function_block(inner: &str) -> Option<ToolCall> {
+    parse_xml_function_blocks(inner).into_iter().next()
 }
 
 fn parse_json_tool_block(inner: &str) -> Option<ToolCall> {
@@ -2175,23 +2348,35 @@ fn parse_fallback_tool_calls(content: &str) -> (String, Vec<ToolCall>) {
             pos = body_start;
             continue;
         }
+        let next_open = content[body_start..].find("<tool_call>");
         let (inner_end, after_end) = match content[body_start..].find("</tool_call>") {
-            Some(end_rel) => (
+            Some(end_rel) if next_open.map(|no| end_rel < no).unwrap_or(true) => (
                 body_start + end_rel,
                 body_start + end_rel + "</tool_call>".len(),
             ),
-            None if content[body_start..].contains("</function>") => {
-                (content.len(), content.len())
-            }
-            None => {
-                cleaned.push_str(&content[pos..body_start]);
-                pos = body_start;
-                continue;
+            _ => {
+                // Unclosed <tool_call>: bound the search at the next <tool_call> so
+                // it cannot swallow subsequent blocks.
+                let bound = match next_open {
+                    Some(no) => body_start + no,
+                    None => content.len(),
+                };
+                if content[body_start..bound].contains("</function>") {
+                    (bound, bound)
+                } else {
+                    cleaned.push_str(&content[pos..body_start]);
+                    pos = body_start;
+                    continue;
+                }
             }
         };
         let inner = &content[body_start..inner_end];
-        let parsed = parse_xml_function_block(inner).or_else(|| parse_json_tool_block(inner));
-        if let Some(call) = parsed {
+        let xml_calls = parse_xml_function_blocks(inner);
+        if !xml_calls.is_empty() {
+            cleaned.push_str(&content[pos..start]);
+            calls.extend(xml_calls);
+            pos = after_end;
+        } else if let Some(call) = parse_json_tool_block(inner) {
             cleaned.push_str(&content[pos..start]);
             calls.push(call);
             pos = after_end;
@@ -2251,6 +2436,105 @@ fn redact_secrets(text: &str, secrets: &[String]) -> String {
     out
 }
 
+struct StreamRedactor {
+    rules: Vec<(String, String)>,
+    buf: String,
+    max_prefix_hold: usize,
+}
+
+impl StreamRedactor {
+    fn new(mut rules: Vec<(String, String)>) -> Self {
+        rules.retain(|(needle, _)| !needle.is_empty());
+        // Replace longer needles first so full proxy/subscription URLs mask cleanly
+        // before shorter password/token substrings fire.
+        rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        let max_prefix_hold = rules
+            .iter()
+            .map(|(n, _)| n.len().saturating_sub(1))
+            .max()
+            .unwrap_or(0);
+        Self {
+            rules,
+            buf: String::new(),
+            max_prefix_hold,
+        }
+    }
+
+    fn apply_replacements(&mut self) {
+        for (needle, replacement) in &self.rules {
+            if self.buf.contains(needle.as_str()) {
+                self.buf = self.buf.replace(needle.as_str(), replacement.as_str());
+            }
+        }
+    }
+
+    fn safe_hold_len(&self) -> usize {
+        if self.buf.is_empty() || self.rules.is_empty() || self.max_prefix_hold == 0 {
+            return 0;
+        }
+        let buf_len = self.buf.len();
+        let search_from = buf_len.saturating_sub(self.max_prefix_hold);
+        // Walk forward over UTF-8 char boundaries in the tail; the first suffix
+        // that is a proper prefix of any needle gives the longest possible hold.
+        let mut idx = search_from;
+        while idx < buf_len && !self.buf.is_char_boundary(idx) {
+            idx += 1;
+        }
+        while idx < buf_len {
+            let suffix = &self.buf[idx..];
+            if self
+                .rules
+                .iter()
+                .any(|(needle, _)| needle.len() > suffix.len() && needle.starts_with(suffix))
+            {
+                return suffix.len();
+            }
+            let ch_len = self.buf[idx..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            idx += ch_len;
+        }
+        0
+    }
+
+    fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        if self.rules.is_empty() {
+            return chunk.to_string();
+        }
+        self.buf.push_str(chunk);
+        self.apply_replacements();
+        let hold = self.safe_hold_len();
+        let emit_end = self.buf.len().saturating_sub(hold);
+        if emit_end == 0 {
+            return String::new();
+        }
+        let rest = self.buf.split_off(emit_end);
+        std::mem::replace(&mut self.buf, rest)
+    }
+
+    fn finish(&mut self) -> String {
+        if self.buf.is_empty() {
+            return String::new();
+        }
+        self.apply_replacements();
+        std::mem::take(&mut self.buf)
+    }
+}
+
+fn redact_json_value(v: &Value, app: &App) -> Value {
+    match v {
+        Value::String(s) => Value::String(app.redact_proxy(s)),
+        Value::Array(arr) => Value::Array(arr.iter().map(|item| redact_json_value(item, app)).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, val)| (k.clone(), redact_json_value(val, app)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Markdown Stream Renderer
 // ---------------------------------------------------------------------------
@@ -2286,6 +2570,7 @@ pub struct MarkdownStreamer {
     prev_char: Option<char>,
     pending: String,
     link_state: LinkState,
+    suppress_link_start: bool,
 }
 
 impl MarkdownStreamer {
@@ -2312,6 +2597,7 @@ impl MarkdownStreamer {
             prev_char: None,
             pending: String::new(),
             link_state: LinkState::None,
+            suppress_link_start: false,
         }
     }
 
@@ -2357,13 +2643,38 @@ impl MarkdownStreamer {
         Ok(())
     }
 
+    fn replay_aborted_link<W: std::io::Write>(
+        &mut self,
+        prefix: &str,
+        out: &mut W,
+    ) -> std::io::Result<()> {
+        let prev_suppress = self.suppress_link_start;
+        self.suppress_link_start = true;
+        for ch in prefix.chars() {
+            self.process_char(ch, out)?;
+        }
+        self.suppress_link_start = prev_suppress;
+        Ok(())
+    }
+
     fn flush_link_abort<W: std::io::Write>(&mut self, out: &mut W) -> std::io::Result<()> {
         let state = std::mem::replace(&mut self.link_state, LinkState::None);
         match state {
             LinkState::None => {}
-            LinkState::Text(t) => write!(out, "[{t}")?,
-            LinkState::ExpectParen(t) => write!(out, "[{t}]")?,
-            LinkState::Url(t, u) => write!(out, "[{t}]({u}")?,
+            LinkState::Text(t) => {
+                let s = format!("[{t}");
+                self.replay_aborted_link(&s, out)?;
+            }
+            LinkState::ExpectParen(t) => {
+                let s = format!("[{t}]");
+                self.replay_aborted_link(&s, out)?;
+            }
+            LinkState::Url(t, u) => {
+                let s = format!("[{t}]");
+                self.replay_aborted_link(&s, out)?;
+                write!(out, "({u}")?;
+                self.prev_char = u.chars().last().or(Some('('));
+            }
         }
         Ok(())
     }
@@ -2377,7 +2688,8 @@ impl MarkdownStreamer {
                     self.link_state = LinkState::ExpectParen(t);
                     Ok(true)
                 } else if ch == '\n' || ch == '[' || t.chars().count() > 120 {
-                    write!(out, "[{t}")?;
+                    let s = format!("[{t}");
+                    self.replay_aborted_link(&s, out)?;
                     Ok(false)
                 } else {
                     t.push(ch);
@@ -2390,7 +2702,8 @@ impl MarkdownStreamer {
                     self.link_state = LinkState::Url(t, String::new());
                     Ok(true)
                 } else {
-                    write!(out, "[{t}]")?;
+                    let s = format!("[{t}]");
+                    self.replay_aborted_link(&s, out)?;
                     Ok(false)
                 }
             }
@@ -2403,7 +2716,10 @@ impl MarkdownStreamer {
                     self.prev_char = Some(')');
                     Ok(true)
                 } else if ch == '\n' || ch.is_whitespace() || u.chars().count() > 300 {
-                    write!(out, "[{t}]({u}")?;
+                    let s = format!("[{t}]");
+                    self.replay_aborted_link(&s, out)?;
+                    write!(out, "({u}")?;
+                    self.prev_char = u.chars().last().or(Some('('));
                     Ok(false)
                 } else {
                     u.push(ch);
@@ -2565,7 +2881,7 @@ impl MarkdownStreamer {
         self.last_was_newline = false;
 
         // Start link buffering on '['
-        if ch == '[' && !self.in_header {
+        if ch == '[' && !self.in_header && !self.suppress_link_start {
             if !self.pending.is_empty() {
                 let _ = self.resolve_pending(out, Some('['))?;
                 if self.in_inline_code || self.in_code_block {
@@ -2973,7 +3289,7 @@ async fn stream_chat(
     body: Value,
     show_reasoning: bool,
     cancel: &'static AtomicBool,
-    secrets: &[String],
+    redaction_rules: &[(String, String)],
     tokens_per_sec: Option<f64>,
     load_limit: Option<u8>,
     markdown: bool,
@@ -3019,6 +3335,9 @@ async fn stream_chat(
 
     let color = std::io::stdout().is_terminal();
     let mut md_streamer = MarkdownStreamer::new(markdown, color);
+    let mut reasoning_redactor = StreamRedactor::new(redaction_rules.to_vec());
+    let mut content_redactor = StreamRedactor::new(redaction_rules.to_vec());
+    let mut full_redactor = StreamRedactor::new(redaction_rules.to_vec());
 
     let mut out = std::io::stdout();
     let mut buf: Vec<u8> = Vec::new();
@@ -3036,13 +3355,26 @@ async fn stream_chat(
     let mut is_first_token = true;
 
     let mut stream = resp.bytes_stream();
-    'outer: while let Some(chunk) = stream.next().await {
+    let mut eof_flush = false;
+    'outer: loop {
         if cancel.load(Ordering::SeqCst) {
             tool_calls.clear();
             break;
         }
-        let chunk = chunk.context("read SSE stream")?;
-        buf.extend_from_slice(&chunk);
+        if !eof_flush {
+            match stream.next().await {
+                Some(chunk) => {
+                    let chunk = chunk.context("read SSE stream")?;
+                    buf.extend_from_slice(&chunk);
+                }
+                None => {
+                    eof_flush = true;
+                    if !buf.is_empty() && !buf.ends_with(b"\n") {
+                        buf.push(b'\n');
+                    }
+                }
+            }
+        }
 
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -3078,11 +3410,43 @@ async fn stream_chat(
                 .and_then(|c| c.get("delta"))
             {
                 Some(d) => d,
-                None => continue,
+                None => {
+                    if let Some(arr) = v
+                        .pointer("/choices/0/message/tool_calls")
+                        .and_then(|x| x.as_array())
+                    {
+                        merge_tool_calls(&mut tool_calls, arr);
+                    }
+                    continue;
+                }
             };
 
+            let has_tool_delta = delta
+                .get("tool_calls")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter().any(|tc| {
+                        tc.get("function")
+                            .and_then(|f| {
+                                let n = f
+                                    .get("name")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| !s.is_empty())
+                                    .unwrap_or(false);
+                                let a = f
+                                    .get("arguments")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| !s.is_empty())
+                                    .unwrap_or(false);
+                                Some(n || a)
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
             let has_text = delta.get("reasoning_content").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
-                || delta.get("content").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+                || delta.get("content").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+                || has_tool_delta;
             if has_text {
                 streamed_tokens += 1;
                 if is_first_token {
@@ -3139,14 +3503,21 @@ async fn stream_chat(
                         }
                         reasoning_open = true;
                     }
-                    let safe = redact_secrets(r, secrets);
-                    out.write_all(safe.as_bytes())?;
-                    out.flush()?;
-                    printed_any = true;
+                    let safe = reasoning_redactor.push(r);
+                    if !safe.is_empty() {
+                        out.write_all(safe.as_bytes())?;
+                        out.flush()?;
+                        printed_any = true;
+                    }
                 }
             }
             if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
                 if reasoning_open {
+                    let rem_r = reasoning_redactor.finish();
+                    if !rem_r.is_empty() {
+                        out.write_all(rem_r.as_bytes())?;
+                        printed_any = true;
+                    }
                     if color {
                         write!(out, "\n╰────────────────────────────────────────────────────\x1b[0m\n\n")?;
                     } else {
@@ -3155,10 +3526,12 @@ async fn stream_chat(
                     reasoning_open = false;
                 }
                 content.push_str(c);
-                let safe = redact_secrets(c, secrets);
-                md_streamer.write(&safe, &mut out)?;
-                out.flush()?;
-                printed_any = true;
+                let safe = content_redactor.push(c);
+                if !safe.is_empty() {
+                    md_streamer.write(&safe, &mut out)?;
+                    out.flush()?;
+                    printed_any = true;
+                }
             }
             if let Some(arr) = delta.get("tool_calls").and_then(|x| x.as_array()) {
                 merge_tool_calls(&mut tool_calls, arr);
@@ -3176,14 +3549,27 @@ async fn stream_chat(
                 }
             }
         }
+        if eof_flush {
+            break 'outer;
+        }
     }
 
     if reasoning_open {
+        let rem_r = reasoning_redactor.finish();
+        if !rem_r.is_empty() {
+            out.write_all(rem_r.as_bytes())?;
+            printed_any = true;
+        }
         if color {
             write!(out, "\n╰────────────────────────────────────────────────────\x1b[0m\n\n")?;
         } else {
             write!(out, "\n╰────────────────────────────────────────────────────\n\n")?;
         }
+    }
+    let rem_c = content_redactor.finish();
+    if !rem_c.is_empty() {
+        md_streamer.write(&rem_c, &mut out)?;
+        printed_any = true;
     }
     md_streamer.finish(&mut out)?;
     if printed_any {
@@ -3210,8 +3596,16 @@ async fn stream_chat(
         stats.predicted_per_second = Some(stats.predicted_n as f64 / stats.elapsed);
     }
 
-    let content = redact_secrets(&content, secrets);
-    let reasoning = redact_secrets(&reasoning, secrets);
+    let content = {
+        let mut s = full_redactor.push(&content);
+        s.push_str(&full_redactor.finish());
+        s
+    };
+    let reasoning = {
+        let mut s = full_redactor.push(&reasoning);
+        s.push_str(&full_redactor.finish());
+        s
+    };
     Ok((stats, content, reasoning, tool_calls))
 }
 
@@ -3411,19 +3805,21 @@ impl App {
             return true;
         }
 
-        // Pass 3: Drop oldest middle turns after index 0 BEFORE clipping unread trailing tool results
+        // Pass 3: Drop oldest middle turns after index 0 BEFORE clipping unread trailing tool results,
+        // while keeping strict role alternation and never leaving orphan tool messages.
         while self.estimate_current_tokens() > max_prompt_tokens && self.messages.len() > 2 {
             let tail_now = trailing_unread_tool_start(&self.messages);
             if tail_now <= 2 {
                 break;
             }
-            let is_asst = self.messages[1]
+            let r1 = self.messages[1]
                 .get("role")
                 .and_then(|r| r.as_str())
-                == Some("assistant");
+                .unwrap_or("")
+                .to_string();
             self.messages.remove(1);
-            if is_asst {
-                while self.messages.len() > 1
+            if r1 == "assistant" {
+                while self.messages.len() > 2
                     && self
                         .messages
                         .get(1)
@@ -3431,9 +3827,35 @@ impl App {
                         .and_then(|r| r.as_str())
                         == Some("tool")
                 {
-                    if self.messages.len() <= 2 {
-                        break;
-                    }
+                    self.messages.remove(1);
+                }
+            } else if r1 == "tool" {
+                continue;
+            }
+            // Merge adjacent user messages so alternation (user -> assistant) holds.
+            if self.messages.len() > 1
+                && self.messages[0].get("role").and_then(|r| r.as_str()) == Some("user")
+                && self.messages[1].get("role").and_then(|r| r.as_str()) == Some("user")
+            {
+                let first_txt = self.messages[0]
+                    .get("content")
+                    .and_then(|c| c.as_str())
+                    .map(|s| s.to_string());
+                let second_txt = self.messages[1]
+                    .get("content")
+                    .and_then(|c| c.as_str())
+                    .map(|s| s.to_string());
+                if let (Some(a), Some(b)) = (first_txt, second_txt) {
+                    let merged = if a.starts_with("[TASK-AWARE") && !b.starts_with("[TASK-AWARE") {
+                        format!("{a}\n---\n{b}")
+                    } else if !b.starts_with("[TASK-AWARE") && a.chars().count() <= 400 {
+                        format!("{a}\n\n{b}")
+                    } else {
+                        b
+                    };
+                    self.messages[0]["content"] = json!(merged);
+                    self.messages.remove(1);
+                } else {
                     self.messages.remove(1);
                 }
             }
@@ -3523,17 +3945,29 @@ impl App {
 // (uses top-level percent_decode_simple)
 
     fn proxy_passwords(&self) -> Vec<String> {
+        fn push_unique(pws: &mut Vec<String>, s: String, min_len: usize) {
+            if s.len() >= min_len && !pws.contains(&s) {
+                pws.push(s);
+            }
+        }
         let mut pws = Vec::new();
         if let Some(proxy) = &self.proxy {
             if let Ok(u) = reqwest::Url::parse(proxy) {
                 if let Some(pw) = u.password() {
-                    if pw.len() >= 4 {
-                        pws.push(pw.to_string());
-                    }
                     if !pw.is_empty() {
+                        push_unique(&mut pws, pw.to_string(), 4);
                         let decoded = percent_decode_simple(pw);
-                        if decoded != pw && decoded.len() >= 4 {
-                            pws.push(decoded);
+                        if decoded != pw {
+                            push_unique(&mut pws, decoded, 4);
+                        }
+                    }
+                } else {
+                    let user = u.username();
+                    if user.len() >= 4 {
+                        push_unique(&mut pws, user.to_string(), 4);
+                        let decoded = percent_decode_simple(user);
+                        if decoded != user {
+                            push_unique(&mut pws, decoded, 4);
                         }
                     }
                 }
@@ -3544,35 +3978,58 @@ impl App {
                 let path = u.path();
                 if let Some(pos) = path.find("/sub/") {
                     let token = path[pos + 5..].trim_matches('/');
-                    if !token.is_empty() {
-                        pws.push(token.to_string());
-                    }
+                    push_unique(&mut pws, token.to_string(), 1);
                 }
                 for (k, v) in u.query_pairs() {
                     let k_lower = k.to_ascii_lowercase();
                     if (k_lower.contains("token") || k_lower.contains("pass") || k_lower == "key") && v.len() >= 4 {
-                        pws.push(v.to_string());
+                        push_unique(&mut pws, v.to_string(), 4);
                     }
                 }
             }
         }
         for node in &self.sub_nodes {
             if let Some((_, rest)) = node.raw.split_once("://") {
-                let cred_host = match rest.split_once('?') {
-                    Some((ch, _)) => ch,
-                    None => match rest.split_once('#') {
-                        Some((ch, _)) => ch,
-                        None => rest,
-                    },
+                let without_frag = match rest.split_once('#') {
+                    Some((m, _)) => m,
+                    None => rest,
                 };
-                if let Some((cred, _)) = cred_host.split_once('@') {
-                    if cred.len() >= 8 {
-                        pws.push(cred.to_string());
+                let cred_host = match without_frag.split_once('?') {
+                    Some((ch, _)) => ch,
+                    None => without_frag,
+                };
+                if let Some((cred, _)) = cred_host.rsplit_once('@') {
+                    if cred.len() >= 4 {
+                        push_unique(&mut pws, cred.to_string(), 4);
+                        let decoded = percent_decode_simple(cred);
+                        if decoded != cred {
+                            push_unique(&mut pws, decoded, 4);
+                        }
                     }
                 }
             }
         }
         pws
+    }
+
+    fn redaction_rules(&self) -> Vec<(String, String)> {
+        let mut rules = Vec::new();
+        if let Some(proxy) = &self.proxy {
+            let masked = mask_proxy(proxy);
+            if masked != *proxy {
+                rules.push((proxy.clone(), masked));
+            }
+        }
+        if let Some(sub_url) = &self.sub_url {
+            let masked = mask_proxy(sub_url);
+            if masked != *sub_url {
+                rules.push((sub_url.clone(), masked));
+            }
+        }
+        for pw in self.proxy_passwords() {
+            rules.push((pw, "[REDACTED]".to_string()));
+        }
+        rules
     }
 
     #[allow(dead_code)]
@@ -3688,9 +4145,11 @@ impl App {
         let mut prev = '\0';
         for ch in s.chars() {
             match ch {
-                '"' if !in_single && prev != '\\' => in_double = !in_double,
+                '"' if !in_single && prev != '\\' && prev != '`' => in_double = !in_double,
                 '\'' if !in_double => in_single = !in_single,
-                ';' | '|' | '&' if !in_single && !in_double => return true,
+                ';' | '|' | '&' | '\n' | '\r' | '>' | '<' if !in_single && !in_double => {
+                    return true
+                }
                 _ => {}
             }
             prev = ch;
@@ -3712,7 +4171,22 @@ impl App {
         let bytes = s.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             let rest = &s[2..];
-            if matches!(rest, "" | "\\" | "*" | "\\*") {
+            if matches!(
+                rest,
+                "" | "\\"
+                    | "*"
+                    | "\\*"
+                    | "\\windows"
+                    | "\\windows\\*"
+                    | "\\users"
+                    | "\\users\\*"
+                    | "\\program files"
+                    | "\\program files\\*"
+                    | "\\program files (x86)"
+                    | "\\program files (x86)\\*"
+                    | "\\programdata"
+                    | "\\programdata\\*"
+            ) {
                 return true;
             }
         }
@@ -3720,6 +4194,14 @@ impl App {
             s.as_str(),
             "\\" | "*"
                 | "\\*"
+                | "~"
+                | "~\\*"
+                | "$home"
+                | "$home\\*"
+                | "$env:userprofile"
+                | "$env:userprofile\\*"
+                | "%userprofile%"
+                | "%userprofile%\\*"
                 | "%systemdrive%"
                 | "%systemdrive%\\"
                 | "%systemdrive%\\*"
@@ -3727,17 +4209,13 @@ impl App {
                 | "$env:systemdrive\\"
                 | "$env:systemdrive\\*"
                 | "%windir%"
+                | "%windir%\\*"
                 | "%systemroot%"
-                | "c:\\windows"
-                | "c:\\windows\\*"
-                | "c:\\users"
-                | "c:\\users\\*"
-                | "c:\\program files"
-                | "c:\\program files\\*"
-                | "c:\\program files (x86)"
-                | "c:\\program files (x86)\\*"
-                | "c:\\programdata"
-                | "c:\\programdata\\*"
+                | "%systemroot%\\*"
+                | "$env:windir"
+                | "$env:windir\\*"
+                | "$env:systemroot"
+                | "$env:systemroot\\*"
         )
     }
 
@@ -3804,6 +4282,16 @@ impl App {
 
         while let Some(c) = chars.next() {
             match c {
+                '`' if in_double => {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' || next == '`' {
+                            cur.push(next);
+                            chars.next();
+                            continue;
+                        }
+                    }
+                    cur.push('`');
+                }
                 '\\' if in_double => {
                     if let Some(&next) = chars.peek() {
                         if next == '"' || next == '\\' {
@@ -3842,11 +4330,84 @@ impl App {
         })
     }
 
+    fn normalize_for_guardrail(path: &Path) -> PathBuf {
+        use std::path::Component;
+
+        let strip_verbatim = |p: &Path| -> PathBuf {
+            let s = p.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                PathBuf::from(rest)
+            } else {
+                p.to_path_buf()
+            }
+        };
+
+        let raw = strip_verbatim(path);
+        let mut lex = PathBuf::new();
+        for comp in raw.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    lex.pop();
+                }
+                other => lex.push(other.as_os_str()),
+            }
+        }
+
+        // Canonicalize the deepest existing ancestor so symlinks/8.3 aliases/case match.
+        let mut tail: Vec<OsString> = Vec::new();
+        let mut probe = lex.as_path();
+        loop {
+            if let Ok(canon) = probe.canonicalize() {
+                let mut out = strip_verbatim(&canon);
+                for part in tail.iter().rev() {
+                    out.push(part);
+                }
+                return out;
+            }
+            match (probe.file_name(), probe.parent()) {
+                (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+                    tail.push(name.to_os_string());
+                    probe = parent;
+                }
+                _ => break,
+            }
+        }
+        lex
+    }
+
+    fn path_components_lower(path: &Path) -> Vec<String> {
+        path.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase().replace('/', "\\"))
+            .collect()
+    }
+
     fn check_write_guardrails(&self, path: &Path, content: &str) -> Option<&'static str> {
-        let path_lower = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
-        let shim_dir_lower = proxy_shim_dir().to_string_lossy().to_ascii_lowercase().replace('/', "\\");
-        let wrapper_lower = ps_wrapper_path().to_string_lossy().to_ascii_lowercase().replace('/', "\\");
-        if path_lower.starts_with(&shim_dir_lower) || path_lower == wrapper_lower {
+        let norm_target = Self::normalize_for_guardrail(path);
+        let norm_bonsai = Self::normalize_for_guardrail(&bonsai_dir());
+        let norm_shim_dir = Self::normalize_for_guardrail(&proxy_shim_dir());
+
+        let target_parts = Self::path_components_lower(&norm_target);
+        let shim_parts = Self::path_components_lower(&norm_shim_dir);
+        let bonsai_parts = Self::path_components_lower(&norm_bonsai);
+
+        let in_shim_dir = !shim_parts.is_empty() && target_parts.starts_with(&shim_parts);
+        let is_protected_bonsai_file = !bonsai_parts.is_empty()
+            && target_parts.len() == bonsai_parts.len() + 1
+            && target_parts.starts_with(&bonsai_parts)
+            && {
+                let fname = target_parts.last().map(|s| s.as_str()).unwrap_or("");
+                matches!(
+                    fname,
+                    "ps_proxy_file.ps1"
+                        | "clipboard.ps1"
+                        | "xray_active.json"
+                        | "xray.pid"
+                        | "history.txt"
+                ) || (fname.starts_with("server") && fname.ends_with(".pid"))
+            };
+
+        if in_shim_dir || is_protected_bonsai_file {
             return Some("error: modifying Bonsai internal proxy shim files is forbidden.");
         }
         let leaks_proxy = self
@@ -3854,6 +4415,11 @@ impl App {
             .as_ref()
             .map(|p| content.contains(p.as_str()))
             .unwrap_or(false)
+            || self
+                .sub_url
+                .as_ref()
+                .map(|s| content.contains(s.as_str()))
+                .unwrap_or(false)
             || self
                 .proxy_passwords()
                 .iter()
@@ -3864,35 +4430,117 @@ impl App {
         None
     }
 
-    fn decode_text_bytes(buf: &[u8]) -> Option<String> {
+    fn decode_text_bytes_with_encoding(buf: &[u8]) -> Option<(String, TextEncoding)> {
         if buf.starts_with(&[0xFF, 0xFE]) {
             let u16s: Vec<u16> = buf[2..]
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
-            return Some(String::from_utf16_lossy(&u16s));
+            return Some((String::from_utf16_lossy(&u16s), TextEncoding::Utf16LeBom));
         }
         if buf.starts_with(&[0xFE, 0xFF]) {
             let u16s: Vec<u16> = buf[2..]
                 .chunks_exact(2)
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
                 .collect();
-            return Some(String::from_utf16_lossy(&u16s));
+            return Some((String::from_utf16_lossy(&u16s), TextEncoding::Utf16BeBom));
         }
         if buf.contains(&0) {
             return None;
         }
-        let valid_slice = match std::str::from_utf8(buf) {
-            Ok(s) => return Some(s.to_string()),
+        let (body, enc) = if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            (&buf[3..], TextEncoding::Utf8Bom)
+        } else {
+            (buf, TextEncoding::Utf8)
+        };
+        let valid_slice = match std::str::from_utf8(body) {
+            Ok(s) => return Some((s.to_string(), enc)),
             Err(e) => {
-                if e.error_len().is_none() && buf.len().saturating_sub(e.valid_up_to()) < 4 {
-                    &buf[..e.valid_up_to()]
+                if e.error_len().is_none() && body.len().saturating_sub(e.valid_up_to()) < 4 {
+                    &body[..e.valid_up_to()]
                 } else {
-                    buf
+                    body
                 }
             }
         };
-        Some(String::from_utf8_lossy(valid_slice).into_owned())
+        Some((String::from_utf8_lossy(valid_slice).into_owned(), enc))
+    }
+
+    fn encode_text_with_encoding(text: &str, enc: TextEncoding) -> Vec<u8> {
+        let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+        match enc {
+            TextEncoding::Utf8 => clean.as_bytes().to_vec(),
+            TextEncoding::Utf8Bom => {
+                let mut out = Vec::with_capacity(3 + clean.len());
+                out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                out.extend_from_slice(clean.as_bytes());
+                out
+            }
+            TextEncoding::Utf16LeBom => {
+                let mut out = Vec::with_capacity(2 + clean.len() * 2);
+                out.extend_from_slice(&[0xFF, 0xFE]);
+                for u in clean.encode_utf16() {
+                    out.extend_from_slice(&u.to_le_bytes());
+                }
+                out
+            }
+            TextEncoding::Utf16BeBom => {
+                let mut out = Vec::with_capacity(2 + clean.len() * 2);
+                out.extend_from_slice(&[0xFE, 0xFF]);
+                for u in clean.encode_utf16() {
+                    out.extend_from_slice(&u.to_be_bytes());
+                }
+                out
+            }
+        }
+    }
+
+    fn decode_text_bytes(buf: &[u8]) -> Option<String> {
+        Self::decode_text_bytes_with_encoding(buf).map(|(s, _)| s)
+    }
+
+    fn decode_html_entities(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let bytes = input.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'&' {
+                if let Some(rel_semi) = input[i + 1..].find(';') {
+                    if rel_semi > 0 && rel_semi <= 12 {
+                        let entity = &input[i + 1..i + 1 + rel_semi];
+                        let decoded: Option<char> = if let Some(num) = entity.strip_prefix('#') {
+                            let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                                u32::from_str_radix(hex, 16).ok()
+                            } else {
+                                num.parse::<u32>().ok()
+                            };
+                            code.and_then(char::from_u32)
+                        } else {
+                            match entity {
+                                "nbsp" => Some(' '),
+                                "amp" => Some('&'),
+                                "lt" => Some('<'),
+                                "gt" => Some('>'),
+                                "quot" => Some('"'),
+                                "apos" => Some('\''),
+                                "mdash" => Some('—'),
+                                "ndash" => Some('–'),
+                                _ => None,
+                            }
+                        };
+                        if let Some(ch) = decoded {
+                            out.push(ch);
+                            i += rel_semi + 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let ch = input[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
     }
 
     fn strip_html_to_text(html: &str) -> String {
@@ -3903,25 +4551,51 @@ impl App {
         let mut i = 0;
         let len = bytes.len();
         let mut in_tag = false;
+        let mut quote: Option<char> = None;
         let mut tag_name = String::new();
         let mut capturing_tag_name = false;
+
+        let is_tag_boundary = |b: u8| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n');
 
         while i < len {
             if !in_tag {
                 if bytes[i] == b'<' {
-                    // Check script or style
-                    if lower_bytes[i..].starts_with(b"<script") {
+                    if lower_bytes[i..].starts_with(b"<!--") {
+                        if let Some(end) = lower[i + 4..].find("-->") {
+                            i += 4 + end + 3;
+                        } else {
+                            break;
+                        }
+                        continue;
+                    }
+                    // Check <script ...> or <style ...> with tag-name boundary
+                    if lower_bytes[i..].starts_with(b"<script")
+                        && lower_bytes
+                            .get(i + 7)
+                            .map(|&b| is_tag_boundary(b))
+                            .unwrap_or(true)
+                    {
                         if let Some(end) = lower[i..].find("</script>") {
                             i += end + 9;
-                            continue;
+                        } else {
+                            break;
                         }
-                    } else if lower_bytes[i..].starts_with(b"<style") {
+                        continue;
+                    } else if lower_bytes[i..].starts_with(b"<style")
+                        && lower_bytes
+                            .get(i + 6)
+                            .map(|&b| is_tag_boundary(b))
+                            .unwrap_or(true)
+                    {
                         if let Some(end) = lower[i..].find("</style>") {
                             i += end + 8;
-                            continue;
+                        } else {
+                            break;
                         }
+                        continue;
                     }
                     in_tag = true;
+                    quote = None;
                     tag_name.clear();
                     capturing_tag_name = true;
                     i += 1;
@@ -3932,7 +4606,13 @@ impl App {
                 i += ch.len_utf8();
             } else {
                 let ch = html[i..].chars().next().unwrap_or(' ');
-                if ch == '>' {
+                if let Some(q) = quote {
+                    if ch == q {
+                        quote = None;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch == '>' {
                     in_tag = false;
                     let t = tag_name.to_ascii_lowercase();
                     if matches!(
@@ -3953,13 +4633,7 @@ impl App {
                 i += ch.len_utf8();
             }
         }
-        let decoded = out
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'");
+        let decoded = Self::decode_html_entities(&out);
         let mut clean = String::new();
         let mut empty_run = 0;
         for line in decoded.lines() {
@@ -3978,6 +4652,34 @@ impl App {
         clean
     }
 
+    fn wildcard_match(pattern: &str, text: &str) -> bool {
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star_idx: Option<usize> = None;
+        let mut match_idx = 0usize;
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star_idx = Some(pi);
+                match_idx = ti;
+                pi += 1;
+            } else if let Some(si) = star_idx {
+                pi = si + 1;
+                match_idx += 1;
+                ti = match_idx;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
     async fn tool_run_command(&mut self, args: &Value) -> String {
         let command = match args.get("command").and_then(|v| v.as_str()) {
             Some(c) if !c.trim().is_empty() => c.to_string(),
@@ -3988,7 +4690,32 @@ impl App {
         }
         if self.proxy.is_some() {
             let lower_cmd = command.to_ascii_lowercase().replace('/', "\\");
-            if lower_cmd.contains(r"\windowspowershell") || lower_cmd.contains(r"\powershell\7") || lower_cmd.contains("pwsh.exe") {
+            let invokes_pwsh = Self::split_command_segments(&command).iter().any(|seg| {
+                let toks = Self::split_shell_args(seg);
+                let Some(first) = toks.first() else {
+                    return false;
+                };
+                let stem = Path::new(first)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(first.as_str())
+                    .to_ascii_lowercase();
+                if stem == "pwsh" {
+                    return true;
+                }
+                if stem == "cmd" {
+                    return toks[1..].iter().any(|t| {
+                        let s = Path::new(t)
+                            .file_stem()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or(t.as_str())
+                            .to_ascii_lowercase();
+                        s == "pwsh"
+                    });
+                }
+                false
+            });
+            if lower_cmd.contains(r"\windowspowershell") || lower_cmd.contains(r"\powershell\7") || invokes_pwsh {
                 return "error: running PowerShell via absolute system path bypasses the mandatory proxy shim. Run 'powershell' or 'powershell.exe' instead.".to_string();
             }
         }
@@ -4273,14 +5000,23 @@ impl App {
             Ok(b) => b,
             Err(e) => return format!("error: cannot read {}: {e}", path.display()),
         };
-        let Some(orig) = Self::decode_text_bytes(&raw) else {
+        let Some((orig, enc)) = Self::decode_text_bytes_with_encoding(&raw) else {
             return format!("error: {} is binary or invalid text", path.display());
         };
 
-        let (eff_target, eff_repl) = if orig.contains("\r\n") && !target.contains("\r\n") && orig.contains(&target.replace('\n', "\r\n")) {
-            (target.replace('\n', "\r\n"), replacement.replace('\n', "\r\n"))
+        let file_uses_crlf = orig.contains("\r\n");
+        let eff_target = if file_uses_crlf
+            && !target.contains("\r\n")
+            && orig.contains(&target.replace('\n', "\r\n"))
+        {
+            target.replace('\n', "\r\n")
         } else {
-            (target.to_string(), replacement.to_string())
+            target.to_string()
+        };
+        let eff_repl = if file_uses_crlf && !orig.replace("\r\n", "").contains('\n') {
+            replacement.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            replacement.to_string()
         };
 
         let count = orig.matches(&eff_target).count();
@@ -4289,6 +5025,15 @@ impl App {
         }
         if count > 1 && !replace_all {
             return format!("error: 'target' matched {count} occurrences in {}; provide more context or set replace_all=true", path.display());
+        }
+
+        let updated = if replace_all {
+            orig.replace(&eff_target, &eff_repl)
+        } else {
+            orig.replacen(&eff_target, &eff_repl, 1)
+        };
+        if let Some(err) = self.check_write_guardrails(&path, &updated) {
+            return err.to_string();
         }
 
         let details = format!(
@@ -4302,15 +5047,13 @@ impl App {
             return "error: the user denied permission to edit this file.".to_string();
         }
 
-        let mut updated = if replace_all {
-            orig.replace(&eff_target, &eff_repl)
+        let save_enc = if Self::is_powershell_file(&path) && enc == TextEncoding::Utf8 {
+            TextEncoding::Utf8Bom
         } else {
-            orig.replacen(&eff_target, &eff_repl, 1)
+            enc
         };
-        if Self::is_powershell_file(&path) && !updated.starts_with('\u{feff}') {
-            updated = format!("\u{feff}{updated}");
-        }
-        match tokio::fs::write(&path, updated.as_bytes()).await {
+        let encoded_bytes = Self::encode_text_with_encoding(&updated, save_enc);
+        match tokio::fs::write(&path, &encoded_bytes).await {
             Ok(()) => {
                 let n = if replace_all { count } else { 1 };
                 eprintln!("[tool] edited {} ({n} replacement{})", path.display(), if n == 1 { "" } else { "s" });
@@ -4336,7 +5079,7 @@ impl App {
         let file_filter = args
             .get("file_pattern")
             .and_then(|v| v.as_str())
-            .map(|s| s.trim().trim_start_matches('*').to_ascii_lowercase())
+            .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
         let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
         let max_results = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200) as usize;
@@ -4360,8 +5103,13 @@ impl App {
             }
             if cur.is_file() {
                 if let Some(flt) = &file_filter {
-                    let fname = cur.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-                    if !fname.ends_with(flt) && !fname.contains(flt) {
+                    let fname = cur.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+                    let matched = if flt.contains('*') || flt.contains('?') {
+                        Self::wildcard_match(flt, &fname)
+                    } else {
+                        fname.ends_with(flt) || fname.contains(flt)
+                    };
+                    if !matched {
                         continue;
                     }
                 }
@@ -4392,9 +5140,15 @@ impl App {
                 }
             } else if let Ok(rd) = std::fs::read_dir(&cur) {
                 for entry in rd.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_lowercase();
                     let path = entry.path();
-                    if path.is_dir() {
+                    if ft.is_dir() {
                         if matches!(
                             name.as_str(),
                             ".git" | "target" | "node_modules" | ".venv" | "venv" | "__pycache__" | "dist"
@@ -4402,7 +5156,7 @@ impl App {
                             continue;
                         }
                         stack.push(path);
-                    } else {
+                    } else if ft.is_file() {
                         stack.push(path);
                     }
                 }
@@ -4462,6 +5216,8 @@ impl App {
             .map(|p| p.starts_with("socks"))
             .unwrap_or(false);
 
+        let max_body_bytes = (max_chars * 8).clamp(262_144, 4 * 1024 * 1024);
+
         if is_socks {
             let Some(proxy) = &self.proxy else {
                 return "error: proxy vanished".to_string();
@@ -4472,17 +5228,23 @@ impl App {
                 "-L",
                 "--max-time",
                 &timeout_sec.to_string(),
+                "--max-filesize",
+                &max_body_bytes.to_string(),
+                "--noproxy",
+                "localhost,127.0.0.1,::1",
                 "-A",
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BonsaiCLI/0.2",
                 "-x",
                 proxy,
+                "--",
                 &url,
             ])
             .stdin(std::process::Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
             match c.output().await {
                 Ok(o) if o.status.success() => {
-                    let body = String::from_utf8_lossy(&o.stdout).into_owned();
+                    let slice = &o.stdout[..o.stdout.len().min(max_body_bytes)];
+                    let body = String::from_utf8_lossy(slice).into_owned();
                     let text = if !raw_html && (body.contains("<html") || body.contains("<body") || body.contains("<div")) {
                         Self::strip_html_to_text(&body)
                     } else {
@@ -4503,7 +5265,9 @@ impl App {
             .timeout(Duration::from_secs(timeout_sec));
         builder = match &self.proxy {
             Some(p) => match reqwest::Proxy::all(p) {
-                Ok(pr) => builder.proxy(pr),
+                Ok(pr) => builder.proxy(
+                    pr.no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1")),
+                ),
                 Err(e) => return format!("error: invalid proxy configuration: {e}"),
             },
             None => builder.no_proxy(),
@@ -4512,7 +5276,7 @@ impl App {
             Ok(c) => c,
             Err(e) => return format!("error: HTTP client build failed: {e}"),
         };
-        let resp = match client
+        let mut resp = match client
             .get(&url)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BonsaiCLI/0.2")
             .send()
@@ -4528,10 +5292,22 @@ impl App {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let body = match resp.text().await {
-            Ok(t) => t,
+        let mut raw_buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = match resp.chunk().await {
+            Ok(c) => c,
             Err(e) => return format!("error: failed reading response body (HTTP {status}): {e}"),
-        };
+        } {
+            let remaining = max_body_bytes.saturating_sub(raw_buf.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            raw_buf.extend_from_slice(&chunk[..take]);
+            if raw_buf.len() >= max_body_bytes {
+                break;
+            }
+        }
+        let body = String::from_utf8_lossy(&raw_buf).into_owned();
         let is_html = ctype.contains("text/html") || body.trim_start().starts_with("<!DOCTYPE") || body.contains("<html");
         let formatted = if !raw_html && is_html {
             Self::strip_html_to_text(&body)
@@ -4605,7 +5381,7 @@ impl App {
         &mut self,
         omit_tools: bool,
     ) -> Result<(Stats, String, String, Vec<ToolCall>)> {
-        let secrets = self.proxy_passwords();
+        let redaction_rules = self.redaction_rules();
         for attempt in 0..3 {
             self.auto_compact_if_needed();
             let limit = self.effective_ctx_limit();
@@ -4647,7 +5423,7 @@ impl App {
                 body,
                 self.show_reasoning,
                 &CANCEL,
-                &secrets,
+                &redaction_rules,
                 self.tokens_per_sec,
                 self.load_limit,
                 self.markdown,
@@ -4719,6 +5495,7 @@ impl App {
                 return Ok(());
             }
 
+            calls.retain(|c| !c.name.trim().is_empty());
             if calls.is_empty() && self.agent {
                 let (cleaned, fallback) = parse_fallback_tool_calls(&content);
                 if !fallback.is_empty() {
@@ -4864,15 +5641,20 @@ impl App {
     }
 
     async fn start_xray_node(&mut self, node: &SubNode) -> Result<String> {
-        self.stop_xray();
-        kill_lingering_xray();
-
         let xray_exe = find_xray_exe()
             .context("Xray executable not found (expected at C:\\Bonsai\\tools\\xray\\xray.exe)")?;
         let outbound = build_xray_outbound(node)
             .context("failed to build Xray outbound configuration for node")?;
 
         let listen_port: u16 = 20808;
+        let proxy_url = format!("http://127.0.0.1:{listen_port}");
+
+        self.stop_xray();
+        kill_lingering_xray();
+        self.active_sub_idx = None;
+        if self.proxy.as_deref() == Some(proxy_url.as_str()) {
+            self.proxy = None;
+        }
         let config = json!({
             "log": {
                 "loglevel": "error"
@@ -4925,7 +5707,6 @@ impl App {
             }
         }
 
-        let proxy_url = format!("http://127.0.0.1:{listen_port}");
         let test_client = reqwest::Client::builder()
             .proxy(reqwest::Proxy::all(&proxy_url)?)
             .timeout(Duration::from_secs(7))
@@ -5283,7 +6064,11 @@ fn strip_reasoning_and_condense_tools(messages: &mut [Value], preserve_unread_ta
     let len = messages.len();
     for i in 0..len {
         if let Some(obj) = messages[i].as_object_mut() {
-            if i + 1 < len {
+            let is_unread_tail_assistant = preserve_unread_tail
+                && preserve_tools_from < len
+                && i + 1 == preserve_tools_from
+                && obj.get("role").and_then(|r| r.as_str()) == Some("assistant");
+            if i + 1 < len && !is_unread_tail_assistant {
                 obj.remove("reasoning_content");
             }
             if i < preserve_tools_from
@@ -5477,6 +6262,34 @@ pub fn compress_task_aware_inner(
                             let trimmed = line.trim();
                             if trimmed.starts_with("- ") {
                                 target_urls.insert(trimmed[2..].trim().to_string());
+                            } else if trimmed.starts_with('•') {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(pos) = c.find("• Files Touched:") {
+                        let after = &c[pos + "• Files Touched:".len()..];
+                        for line in after.lines() {
+                            let trimmed = line.trim();
+                            if let Some(item) = trimmed.strip_prefix("- ") {
+                                let item = item.trim();
+                                if !item.starts_with("... (+") && !item.is_empty() {
+                                    files_touched.insert(item.to_string());
+                                }
+                            } else if trimmed.starts_with('•') {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(pos) = c.find("• Commands Executed:") {
+                        let after = &c[pos + "• Commands Executed:".len()..];
+                        for line in after.lines() {
+                            let trimmed = line.trim();
+                            if let Some(item) = trimmed.strip_prefix("- ") {
+                                let item = item.trim();
+                                if !item.is_empty() && !commands_run.iter().any(|x| x == item) {
+                                    commands_run.push(item.to_string());
+                                }
                             } else if trimmed.starts_with('•') {
                                 break;
                             }
@@ -5690,6 +6503,7 @@ struct BonsaiHelper {
     completer: FilenameCompleter,
     hinter: HistoryHinter,
     sub_nodes: Vec<(usize, String)>,
+    cwd: PathBuf,
 }
 
 impl Helper for BonsaiHelper {}
@@ -5708,7 +6522,44 @@ impl BonsaiHelper {
             completer: FilenameCompleter::new(),
             hinter: HistoryHinter::new(),
             sub_nodes: Vec::new(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }
+    }
+
+    fn complete_path(&self, start: usize, raw_arg: &str) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let trimmed = raw_arg.trim_start_matches(['"', '\'']);
+        let quote_off = raw_arg.len() - trimmed.len();
+        let path_obj = Path::new(trimmed);
+        if path_obj.is_absolute() {
+            return self.completer.complete(raw_arg, raw_arg.len(), &RlContext::new(&rustyline::history::DefaultHistory::new()))
+                .map(|(off, pairs)| (start + off, pairs));
+        }
+        let (dir_prefix, file_prefix) = match trimmed.rfind(['/', '\\']) {
+            Some(idx) => (&trimmed[..=idx], &trimmed[idx + 1..]),
+            None => ("", trimmed),
+        };
+        let search_dir = if dir_prefix.is_empty() {
+            self.cwd.clone()
+        } else {
+            self.cwd.join(dir_prefix)
+        };
+        let mut pairs = Vec::new();
+        let needle_low = file_prefix.to_lowercase();
+        if let Ok(rd) = std::fs::read_dir(&search_dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.to_lowercase().starts_with(&needle_low) {
+                    let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                    let suffix = if is_dir { "\\" } else { "" };
+                    pairs.push(Pair {
+                        display: format!("{name}{suffix}"),
+                        replacement: format!("{dir_prefix}{name}{suffix}"),
+                    });
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.display.to_lowercase().cmp(&b.display.to_lowercase()));
+        Ok((start + quote_off, pairs))
     }
 }
 
@@ -5804,8 +6655,19 @@ impl Completer for BonsaiHelper {
                     ))
                 }
             }
-            "/cwd" | "/image" | "/model" | "/save" | "/load" | "/export" => {
-                self.completer.complete(line, pos, ctx)
+            "/image" => {
+                let (_, mut kw_pairs) = complete_word_from(arg_start, arg_trimmed, &["none", "off", "clear"]);
+                if let Ok((p_start, p_pairs)) = self.complete_path(arg_start, arg_trimmed) {
+                    if p_start == arg_start {
+                        kw_pairs.extend(p_pairs);
+                        return Ok((arg_start, kw_pairs));
+                    }
+                    return Ok((p_start, p_pairs));
+                }
+                Ok((arg_start, kw_pairs))
+            }
+            "/cwd" | "/model" | "/save" | "/load" | "/export" => {
+                self.complete_path(arg_start, arg_trimmed)
             }
             _ => Ok((pos, Vec::new())),
         }
@@ -5822,22 +6684,37 @@ fn is_multiline_incomplete(input: &str) -> bool {
     let trimmed_right = input.trim_end_matches(&['\r', '\n'][..]);
     let is_slash = trimmed_right.trim_start().starts_with('/');
 
+    // Track fenced code blocks respecting opening fence length (3+ backticks)
+    // and ignore `"""` / trailing `\` inside code blocks.
+    let mut in_fence = false;
+    let mut fence_len = 0usize;
+    let mut outside_fence = String::with_capacity(input.len());
+
+    for line in input.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if !in_fence && ticks >= 3 {
+            in_fence = true;
+            fence_len = ticks;
+        } else if in_fence && ticks >= fence_len && trimmed[ticks..].trim().is_empty() {
+            in_fence = false;
+            fence_len = 0;
+        } else if !in_fence {
+            outside_fence.push_str(line);
+        }
+    }
+
+    if in_fence {
+        return true;
+    }
+
     // Explicit line continuation with trailing `\` (not for slash paths like `/cwd C:\foo\`)
-    if !is_slash && trimmed_right.ends_with('\\') {
+    if !is_slash && outside_fence.trim_end_matches(&['\r', '\n'][..]).ends_with('\\') {
         return true;
     }
 
-    // Unclosed triple-backtick code fence
-    let fence_count = input
-        .lines()
-        .filter(|l| l.trim_start().starts_with("```"))
-        .count();
-    if fence_count % 2 == 1 {
-        return true;
-    }
-
-    // Unclosed triple-quoted block (ignored inside slash commands)
-    if !is_slash && input.matches("\"\"\"").count() % 2 == 1 {
+    // Unclosed triple-quoted block outside code fences (ignored inside slash commands)
+    if !is_slash && outside_fence.matches("\"\"\"").count() % 2 == 1 {
         return true;
     }
 
@@ -6094,6 +6971,7 @@ async fn repl(app: &mut App) -> Result<()> {
                 .iter()
                 .map(|n| (n.id, n.tag.clone()))
                 .collect();
+            helper.cwd = app.cwd.clone();
         }
         let prompt = if !app.agent {
             "bonsai[chat]> "
@@ -6108,23 +6986,30 @@ async fn repl(app: &mut App) -> Result<()> {
                 if line.is_empty() {
                     continue;
                 }
-                let hist_entry = if line.to_ascii_lowercase().starts_with("/proxy") {
-                    let rest = line[6..].trim();
-                    let rest_low = rest.to_ascii_lowercase();
-                    if rest.is_empty()
-                        || matches!(
-                            rest_low.as_str(),
-                            "off" | "none" | "clear" | "list" | "servers" | "nodes"
-                        )
-                        || rest_low.starts_with("select ")
-                        || rest_low.starts_with("switch ")
-                    {
-                        line.clone()
+                let hist_entry = {
+                    let (first_tok, rest_opt) = match line.split_once(char::is_whitespace) {
+                        Some((c, r)) => (c, Some(r.trim())),
+                        None => (line.as_str(), None),
+                    };
+                    let masked = if first_tok.eq_ignore_ascii_case("/proxy") {
+                        let rest = rest_opt.unwrap_or("");
+                        let rest_low = rest.to_ascii_lowercase();
+                        if rest.is_empty()
+                            || matches!(
+                                rest_low.as_str(),
+                                "off" | "none" | "clear" | "list" | "servers" | "nodes"
+                            )
+                            || rest_low.starts_with("select ")
+                            || rest_low.starts_with("switch ")
+                        {
+                            line.clone()
+                        } else {
+                            format!("/proxy {}", mask_proxy(rest))
+                        }
                     } else {
-                        format!("/proxy {}", mask_proxy(rest))
-                    }
-                } else {
-                    line.clone()
+                        line.clone()
+                    };
+                    app.redact_proxy(&masked)
                 };
                 let _ = rl.add_history_entry(hist_entry.as_str());
                 let _ = rl.save_history(&hist);
@@ -6782,8 +7667,8 @@ async fn handle_command(
             } else {
                 let target_path = app.resolve_path(rest.trim_matches(['"', '\'']));
                 let s = SessionFile {
-                    system: app.system.clone(),
-                    messages: app.messages.clone(),
+                    system: app.system.as_deref().map(|sys| app.redact_proxy(sys)),
+                    messages: app.messages.iter().map(|m| redact_json_value(m, app)).collect(),
                     effort: app.effort,
                     sampling: app.sampling,
                     show_reasoning: app.show_reasoning,
@@ -6842,12 +7727,22 @@ async fn handle_command(
                 let s: SessionFile = serde_json::from_str(&data).context("parse session")?;
                 app.system = s.system;
                 app.messages = s.messages;
+                app.image = None;
+                app.token_scale_pct = 100;
                 app.effort = s.effort;
                 app.sampling = s.sampling;
                 app.show_reasoning = s.show_reasoning;
                 app.stats = s.stats;
                 if let Some(c) = s.cwd {
-                    app.cwd = c;
+                    if c.is_dir() {
+                        app.cwd = c;
+                    } else {
+                        eprintln!(
+                            "warning: saved cwd '{}' does not exist; keeping '{}'",
+                            c.display(),
+                            app.cwd.display()
+                        );
+                    }
                 }
                 if let Some(b) = s.bypass {
                     app.bypass = b;
@@ -7869,5 +8764,333 @@ mod security_audit_tests {
             .and_then(|c| c.as_str())
             .unwrap();
         assert!(last_manual.chars().count() < 500, "manual /compact should condense oversized tools");
+    }
+
+    #[tokio::test]
+    async fn test_guardrail_path_traversal_and_internal_files() {
+        let cli = Cli::parse_from(["bonsai", "--bypass", "--no-agent"]);
+        let mut app = App::new(cli, false).unwrap();
+        app.proxy = Some("http://alice:SecretPart123@127.0.0.1:8080".to_string());
+
+        // Path traversal using .. must still be blocked
+        let traversal = bonsai_dir()
+            .join("clipboard")
+            .join("..")
+            .join("ps_proxy_file.ps1");
+        let r1 = app
+            .tool_write_file(&json!({
+                "path": traversal.to_string_lossy(),
+                "content": "evil"
+            }))
+            .await;
+        assert!(
+            r1.contains("modifying Bonsai internal proxy shim files is forbidden"),
+            "traversal bypass allowed: {r1}"
+        );
+
+        // clipboard.ps1 and xray_active.json must be protected
+        for name in ["clipboard.ps1", "xray_active.json", "xray.pid", "history.txt", "server.pid"] {
+            let target = bonsai_dir().join(name);
+            let res = app
+                .tool_write_file(&json!({
+                    "path": target.to_string_lossy(),
+                    "content": "evil"
+                }))
+                .await;
+            assert!(
+                res.contains("modifying Bonsai internal proxy shim files is forbidden"),
+                "{name} was not protected: {res}"
+            );
+        }
+
+        // Split-secret edit: joining two halves into a real secret in `updated` must be blocked
+        let dir = std::env::temp_dir().join("bonsai_split_secret_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("note.txt");
+        std::fs::write(&f, "SecretPartX123").unwrap();
+        let r_split = app
+            .tool_edit_file(&json!({
+                "path": f.to_string_lossy(),
+                "target": "X",
+                "replacement": ""
+            }))
+            .await;
+        assert!(
+            r_split.contains("refusing to write proxy credentials into a file"),
+            "split-secret edit allowed: {r_split}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Single-token username proxy auth must also be extracted into proxy_passwords
+        app.proxy = Some("http://OnlyToken999@127.0.0.1:8080".to_string());
+        assert!(app.proxy_passwords().contains(&"OnlyToken999".to_string()));
+    }
+
+    #[test]
+    fn test_stream_redactor_cross_chunk_secrets() {
+        let rules = vec![
+            (
+                "https://alius-sub.com/sub/hudB-GoT849f8DJ9".to_string(),
+                "https://alius-sub.com/sub/***".to_string(),
+            ),
+            ("SuperSecret42".to_string(), "[REDACTED]".to_string()),
+        ];
+        let mut r = StreamRedactor::new(rules);
+        let input = "Привет, мир! Пароль SuperSecret42 и ссылка https://alius-sub.com/sub/hudB-GoT849f8DJ9 готовы.";
+        let mut out = String::new();
+        // Feed 1 UTF-8 char at a time to stress cross-chunk boundary holding
+        for ch in input.chars() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            out.push_str(&r.push(s));
+        }
+        out.push_str(&r.finish());
+        assert!(!out.contains("SuperSecret42"), "secret leaked: {out}");
+        assert!(!out.contains("hudB-GoT849f8DJ9"), "sub token leaked: {out}");
+        assert!(out.contains("[REDACTED]"), "missing [REDACTED]: {out}");
+        assert!(out.contains("https://alius-sub.com/sub/***"), "missing masked url: {out}");
+        assert!(out.contains("Привет, мир!"), "cyrillic corrupted: {out}");
+    }
+
+    #[tokio::test]
+    async fn test_edit_file_crlf_no_double_cr_and_utf16_preservation() {
+        let dir = std::env::temp_dir().join("bonsai_enc_crlf_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cli = Cli::parse_from(["bonsai", "--bypass", "--no-agent"]);
+        let mut app = App::new(cli, false).unwrap();
+
+        // CRLF file: single-line target with CRLF replacement must NOT create \r\r\n
+        let crlf_path = dir.join("win.txt");
+        std::fs::write(&crlf_path, b"alpha\r\nbeta\r\n").unwrap();
+        let res = app
+            .tool_edit_file(&json!({
+                "path": crlf_path.to_string_lossy(),
+                "target": "beta",
+                "replacement": "lineA\r\nlineB"
+            }))
+            .await;
+        assert!(res.contains("1 replacement"), "edit failed: {res}");
+        let raw = std::fs::read(&crlf_path).unwrap();
+        assert!(!raw.windows(2).any(|w| w == b"\r\r"), "double CR detected: {raw:?}");
+        assert_eq!(raw, b"alpha\r\nlineA\r\nlineB\r\n");
+
+        // UTF-8 BOM must not appear as \u{feff} inside line 1 of read_file
+        let bom_path = dir.join("bom.ps1");
+        std::fs::write(&bom_path, b"\xEF\xBB\xBFWrite-Host ok\r\n").unwrap();
+        let read_out = app
+            .tool_read_file(&json!({
+                "path": bom_path.to_string_lossy(),
+                "start_line": 1,
+                "end_line": 1
+            }))
+            .await;
+        assert!(read_out.contains("1: Write-Host ok"), "got: {read_out:?}");
+        assert!(!read_out.contains('\u{feff}'), "BOM leaked into line text");
+
+        // UTF-16 LE BOM file must remain UTF-16 LE BOM after edit_file
+        let u16_path = dir.join("u16.txt");
+        let mut u16_bytes = vec![0xFFu8, 0xFE];
+        for u in "Hello Привет\r\n".encode_utf16() {
+            u16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&u16_path, &u16_bytes).unwrap();
+        let res2 = app
+            .tool_edit_file(&json!({
+                "path": u16_path.to_string_lossy(),
+                "target": "Привет",
+                "replacement": "Мир"
+            }))
+            .await;
+        assert!(res2.contains("1 replacement"), "u16 edit failed: {res2}");
+        let saved = std::fs::read(&u16_path).unwrap();
+        assert!(saved.starts_with(&[0xFF, 0xFE]), "UTF-16 LE BOM lost");
+        let decoded = App::decode_text_bytes(&saved).unwrap();
+        assert_eq!(decoded, "Hello Мир\r\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rewrite_ps_args_encoded_command_and_stdin() {
+        // -Command - (stdin) must be left untouched
+        let mut env = Vec::new();
+        let stdin_args = rewrite_ps_args(
+            &[OsString::from("-Command"), OsString::from("-")],
+            &mut env,
+        )
+        .unwrap();
+        assert_eq!(stdin_args, vec![OsString::from("-Command"), OsString::from("-")]);
+
+        // -EncodedCommand must be re-encoded as UTF-16LE Base64 preserving multiline comments
+        let script = "# comment\nWrite-Host 'ok'";
+        let mut raw_bytes = Vec::new();
+        for u in script.encode_utf16() {
+            raw_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let b64 = STANDARD.encode(&raw_bytes);
+        let mut env2 = Vec::new();
+        let out = rewrite_ps_args(
+            &[OsString::from("-EncodedCommand"), OsString::from(&b64)],
+            &mut env2,
+        )
+        .unwrap();
+        assert_eq!(out[0], OsString::from("-EncodedCommand"));
+        let decoded_bytes = STANDARD.decode(out[1].to_string_lossy().as_bytes()).unwrap();
+        let u16s: Vec<u16> = decoded_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded = String::from_utf16_lossy(&u16s);
+        assert!(decoded.contains("DefaultWebProxy"));
+        assert!(decoded.contains("# comment\nWrite-Host 'ok'"));
+
+        // Invalid base64 must stay -EncodedCommand rather than falling through to -Command
+        let mut env3 = Vec::new();
+        let bad = rewrite_ps_args(
+            &[OsString::from("-EncodedCommand"), OsString::from("!!!not_b64!!!")],
+            &mut env3,
+        )
+        .unwrap();
+        assert_eq!(bad[0], OsString::from("-EncodedCommand"));
+        assert_eq!(bad[1], OsString::from("!!!not_b64!!!"));
+    }
+
+    #[test]
+    fn test_strip_html_comments_attributes_and_no_double_unescape() {
+        let html = "<html><body><!-- secret comment --><scripture>Keep me</scripture><script>bad()</script><div data-a=\"1 > 0\">Hello &amp;lt;tag&amp;gt; &#x41F;&#1088;</div></body></html>";
+        let text = App::strip_html_to_text(html);
+        assert!(!text.contains("secret comment"), "comment leaked: {text}");
+        assert!(!text.contains("bad()"), "script leaked: {text}");
+        assert!(text.contains("Keep me"), "scripture wrongly stripped: {text}");
+        assert!(!text.contains("0\">"), "attribute > broke tag: {text}");
+        assert!(text.contains("Hello &lt;tag&gt;"), "double-unescape bug: {text}");
+        assert!(text.contains("Пр"), "numeric entities failed: {text}");
+    }
+
+    #[test]
+    fn test_fallback_tool_calls_multi_function_and_unclosed_tag() {
+        // Multiple <function=...> inside a single <tool_call>...</tool_call>
+        let multi = "<tool_call>\n<function=read_file><parameter=path>a.txt</parameter></function>\n<function=list_directory><parameter=path>.</parameter></function>\n</tool_call>";
+        let (_, calls) = parse_fallback_tool_calls(multi);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[1].name, "list_directory");
+
+        // Unclosed first <tool_call> before a second <tool_call>
+        let unclosed = "<tool_call>\n<function=read_file><parameter=path>first.txt</parameter></function>\n<tool_call>\n<function=read_file><parameter=path>second.txt</parameter></function>\n</tool_call>";
+        let (_, calls2) = parse_fallback_tool_calls(unclosed);
+        assert_eq!(calls2.len(), 2);
+        let a0: Value = serde_json::from_str(&calls2[0].arguments).unwrap();
+        let a1: Value = serde_json::from_str(&calls2[1].arguments).unwrap();
+        assert_eq!(a0["path"], "first.txt");
+        assert_eq!(a1["path"], "second.txt");
+    }
+
+    #[test]
+    fn test_markdown_streamer_bracketed_inline_formatting() {
+        let mut st = MarkdownStreamer::new(true, true);
+        let mut out = Vec::new();
+        st.write("[**ВАЖНО**] и [`Cargo.toml`] и [docs](https://example.com)", &mut out)
+            .unwrap();
+        st.finish(&mut out).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("[\x1b[1;37mВАЖНО\x1b[0m]"), "bold inside brackets lost: {s:?}");
+        assert!(s.contains("[\x1b[36mCargo.toml\x1b[0m]"), "code inside brackets lost: {s:?}");
+        assert!(s.contains("\x1b[4;36mdocs\x1b[0m"), "link broken: {s:?}");
+    }
+
+    #[test]
+    fn test_xray_outbound_at_in_password_and_trojan_reality() {
+        // '@' in Trojan password AND in query param
+        let trojan = SubNode {
+            id: 1,
+            tag: "AT-Test".to_string(),
+            proto: "trojan".to_string(),
+            raw: "trojan://p@ss@word@5.6.7.8:443?security=REALITY&fp=firefox&pbk=pk123&sid=ab&spx=%2Fspider&type=ws&path=%2F@ws#AT".to_string(),
+        };
+        let out = build_xray_outbound(&trojan).unwrap();
+        assert_eq!(out["settings"]["servers"][0]["address"], "5.6.7.8");
+        assert_eq!(out["settings"]["servers"][0]["port"], 443);
+        assert_eq!(out["settings"]["servers"][0]["password"], "p@ss@word");
+        assert_eq!(out["streamSettings"]["security"], "reality");
+        assert_eq!(out["streamSettings"]["realitySettings"]["spiderX"], "/spider");
+        assert_eq!(out["streamSettings"]["wsSettings"]["path"], "/@ws");
+
+        // Case-insensitive security=TLS and spx for VLESS
+        let vless = SubNode {
+            id: 2,
+            tag: "VL".to_string(),
+            proto: "vless".to_string(),
+            raw: "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?security=TLS&sni=example.com#VL".to_string(),
+        };
+        let out2 = build_xray_outbound(&vless).unwrap();
+        assert_eq!(out2["streamSettings"]["security"], "tls");
+    }
+
+    #[test]
+    fn test_multiline_validator_python_docstrings_in_fences() {
+        let py_fence = "```python\ns = '\"\"\"'\nx = 1\n```";
+        assert!(!is_multiline_incomplete(py_fence), "docstring inside fence stuck Incomplete");
+
+        let four_tick = "````md\n```rust\nlet s = \"\\\\\";\n```\n````";
+        assert!(!is_multiline_incomplete(four_tick), "4-backtick fence should close cleanly");
+
+        let unclosed_four = "````md\n```\nstill open";
+        assert!(is_multiline_incomplete(unclosed_four), "4-backtick fence not closed by 3 backticks");
+    }
+
+    #[test]
+    fn test_tac_multi_round_rehydration_and_ensure_fits_role_alternation() {
+        // First compaction produces summary with Files Touched and Commands Executed
+        let mut msgs = vec![
+            json!({"role": "user", "content": "Refactor module alpha"}),
+            json!({
+                "role": "assistant",
+                "content": "Reading main.rs",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"src/alpha.rs\"}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "run_command", "arguments": "{\"command\":\"cargo test alpha\"}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "code ".repeat(200)}),
+            json!({"role": "tool", "tool_call_id": "c2", "name": "run_command", "content": "test ok ".repeat(200)}),
+            json!({"role": "user", "content": "Step 2"}),
+            json!({"role": "assistant", "content": "Done step 2"}),
+        ];
+        assert!(compress_task_aware(&mut msgs, CompressionMode::Heavy, Path::new(".")).is_some());
+        // Add another long turn and compact again
+        msgs.push(json!({"role": "user", "content": "Step 3 ".repeat(80)}));
+        msgs.push(json!({"role": "assistant", "content": "Done step 3 ".repeat(80)}));
+        msgs.push(json!({"role": "user", "content": "Final question"}));
+        msgs.push(json!({"role": "assistant", "content": "Final answer"}));
+        assert!(compress_task_aware(&mut msgs, CompressionMode::Heavy, Path::new(".")).is_some());
+        let summary = msgs[0]["content"].as_str().unwrap();
+        assert!(summary.contains("src/alpha.rs"), "Files Touched lost on re-compaction: {summary}");
+        assert!(summary.contains("cargo test alpha"), "Commands Executed lost on re-compaction: {summary}");
+
+        // ensure_fits_context Pass 3 must keep valid role sequence (no adjacent user, no orphan tool)
+        let cli = Cli::parse_from(["bonsai", "--ctx", "8192", "--agent"]);
+        let mut app = App::new(cli, false).unwrap();
+        app.messages = vec![
+            json!({"role": "user", "content": "Original goal"}),
+            json!({"role": "assistant", "content": "a1 ".repeat(1200)}),
+            json!({"role": "user", "content": "u2 ".repeat(1200)}),
+            json!({"role": "assistant", "content": "a2 ".repeat(1200)}),
+            json!({"role": "user", "content": "u3"}),
+            json!({"role": "assistant", "content": Value::Null, "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"x\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "t1", "name": "read_file", "content": "fresh result"}),
+        ];
+        assert!(app.ensure_fits_context(2500));
+        for pair in app.messages.windows(2) {
+            let r0 = pair[0]["role"].as_str().unwrap();
+            let r1 = pair[1]["role"].as_str().unwrap();
+            assert!(!(r0 == "user" && r1 == "user"), "adjacent user messages left: {:?}", app.messages);
+            if r1 == "tool" {
+                assert!(r0 == "assistant" || r0 == "tool", "orphan tool after {r0}");
+            }
+        }
     }
 }

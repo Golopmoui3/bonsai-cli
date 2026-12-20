@@ -32,6 +32,8 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Check compilation (zero warnings check)
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo check --locked --all-targets
 
       - name: Run unit tests
