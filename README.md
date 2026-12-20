@@ -19,7 +19,7 @@
 
 ---
 
-**Bonsai CLI** (`v0.2.0`) is a lightweight, high-throughput Rust agent runtime built specifically to squeeze commercial-grade coding agent capabilities onto consumer 8 GB VRAM GPUs using **1.58-bit / PTQ1_0 ternary models** (`Ternary-Bonsai-2-27B-Uncensored-Heretic-PTQ1_0`), without external API fees or cloud lock-in.
+**Bonsai CLI** (`v0.2.1`) is a lightweight, high-throughput Rust agent runtime built specifically to squeeze commercial-grade coding agent capabilities onto consumer 8 GB VRAM GPUs using **1.58-bit / PTQ1_0 ternary models** (`Ternary-Bonsai-2-27B-Uncensored-Heretic-PTQ1_0`), without external API fees or cloud lock-in.
 
 ## 🎬 Live Demo
 
@@ -87,7 +87,7 @@ Measured on local hardware via `llama-bench.exe` (`build d7b289683`):
 
 ### Option A — Prebuilt Binary (No Rust Required)
 
-1. Download **`bonsai-v0.2.0-windows-x64.zip`** (or `bonsai-windows-x64.exe`) from [**GitHub Releases**](https://github.com/Golopmoui3/bonsai-cli/releases/latest).
+1. Download **`bonsai-v0.2.1-windows-x64.zip`** (or `bonsai-windows-x64.exe`) from [**GitHub Releases**](https://github.com/Golopmoui3/bonsai-cli/releases/latest).
 2. Verify the SHA-256 checksum against `SHA256SUMS.txt` and extract `bonsai.exe` to `C:\Bonsai\`.
 3. Launch interactive agent mode:
    ```powershell
@@ -106,7 +106,7 @@ Measured on local hardware via `llama-bench.exe` (`build d7b289683`):
 ### Build & Run
 
 ```powershell
-# Run unit test suite (31 security, markdown, TAC & tool tests)
+# Run unit test suite (45 security, markdown, TAC & tool tests)
 cargo test --locked
 
 # Build optimized release binary
@@ -181,7 +181,7 @@ bonsai-cli/
 ├── scripts/
 │   └── bonsai.cmd             # UTF-8 Windows wrapper
 ├── src/
-│   └── main.rs                # Runtime, tools, TAC, Markdown, Xray & 31 tests
+│   └── main.rs                # Runtime, tools, TAC, Markdown, Xray & 45 tests
 ├── Cargo.lock
 ├── Cargo.toml
 ├── CONTRIBUTING.md            # Development setup, invariants & PR checklist
