@@ -646,6 +646,9 @@ fn rewrite_ps_args(
                 if !inline.is_empty() {
                     command_parts.push(inline.to_string());
                 }
+                if i + 1 < raw.len() {
+                    command_parts.extend(raw[i + 1..].iter().map(|a| a.to_string_lossy().into_owned()));
+                }
             } else {
                 i += 1;
                 if i >= raw.len() {
@@ -4751,9 +4754,16 @@ impl App {
 
         let mut cmd = if shell == "cmd" {
             let mut c = tokio::process::Command::new("cmd.exe");
-            c.arg("/D")
-                .arg("/C")
-                .arg(format!("chcp 65001>nul & {command}"));
+            #[cfg(windows)]
+            {
+                c.raw_arg(format!("/D /C "chcp 65001>nul & {command}""));
+            }
+            #[cfg(not(windows))]
+            {
+                c.arg("/D")
+                    .arg("/C")
+                    .arg(format!("chcp 65001>nul & {command}"));
+            }
             c
         } else {
             let trimmed = command.trim();
@@ -4778,12 +4788,21 @@ impl App {
                     trimmed[11..].trim()
                 };
                 let parsed_args = Self::split_shell_args(rest_str);
-                c.args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                ]);
+                let has_flag = |names: &[&str]| {
+                    parsed_args.iter().any(|a| {
+                        let lo = a.to_ascii_lowercase();
+                        names.iter().any(|n| lo == *n || lo.starts_with(&format!("{n}:")))
+                    })
+                };
+                if !has_flag(&["-noprofile", "/noprofile", "-nop", "/nop"]) {
+                    c.arg("-NoProfile");
+                }
+                if !has_flag(&["-noninteractive", "/noninteractive", "-noni", "/noni"]) {
+                    c.arg("-NonInteractive");
+                }
+                if !has_flag(&["-executionpolicy", "/executionpolicy", "-ep", "/ep", "-ex", "/ex", "-exec", "/exec"]) {
+                    c.args(["-ExecutionPolicy", "Bypass"]);
+                }
                 c.args(parsed_args);
             } else {
                 c.args([
@@ -5402,7 +5421,13 @@ impl App {
                 let notice = "[System notice: Maximum tool rounds reached for this turn and tools are now disabled. Do NOT output <tool_call>, <function=...>, or XML tool tags. Summarize the concrete facts and results collected so far directly in clear text for the user.]";
                 if msgs.last().and_then(|m| m.get("role").and_then(|r| r.as_str())) == Some("user") {
                     if let Some(prev) = msgs.last().and_then(|m| m.get("content").and_then(|c| c.as_str())).map(|s| s.to_string()) {
-                        msgs.last_mut().unwrap()["content"] = json!(format!("{prev}\n\n{notice}"));
+                        if let Some(last) = msgs.last_mut() {
+                            last["content"] = json!(format!("{prev}\n\n{notice}"));
+                        }
+                    } else if let Some(arr) = msgs.last_mut().and_then(|m| m.get_mut("content")).and_then(|c| c.as_array_mut()) {
+                        arr.push(json!({"type": "text", "text": notice}));
+                    } else {
+                        msgs.push(json!({"role": "user", "content": notice}));
                     }
                 } else {
                     msgs.push(json!({"role": "user", "content": notice}));
