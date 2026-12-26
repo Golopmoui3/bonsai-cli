@@ -4756,7 +4756,7 @@ impl App {
             let mut c = tokio::process::Command::new("cmd.exe");
             #[cfg(windows)]
             {
-                c.raw_arg(format!("/D /C "chcp 65001>nul & {command}""));
+                c.raw_arg(format!(r#"/D /C "chcp 65001>nul & {command}""#));
             }
             #[cfg(not(windows))]
             {
